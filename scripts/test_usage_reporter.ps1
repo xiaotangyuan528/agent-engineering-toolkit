@@ -21,10 +21,11 @@ $listed=@{data=@(@{hooks=$probeHooks})}
 '@
     $sampleCollector+=[Environment]::NewLine+$guard
     $sampleCollector+=@'
-$mock.reads++
-$officialFailed=$false
 $email=$testMail
 $plan='plus'
+if($IdentityOnly){return}
+$mock.reads++
+$officialFailed=$false
 $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens})}
 '@
     Set-Content -LiteralPath "$homeDir\collect.ps1" -Value $sampleCollector
@@ -106,6 +107,109 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).state -eq 'off') 'identity opt out'
     & $app forget
     Assert-True (!(Test-Path "$data\device.bin")) 'forget'
+    # Replace the two trusted origins only on this disposable, offline test copy.
+    function Get-TestDigest([string]$s){
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).ToLowerInvariant()
+    }
+    $mockPortal='https://team.example.workers.dev'
+    $mockRelay='https://demo.example.workers.dev'
+    $mockLink="$mockPortal/join/"+('a'*32)
+    $sampleReport=(Get-Content -Raw -LiteralPath $app).Replace('bab5c075a6c488509327b1c337af52b822ebb09f3324700a3da1d28e6ed9b14c',(Get-TestDigest $mockPortal)).Replace('3227aaea42047af23d00b3addd9aff18de47d8a81e2b543ce03f4e305a1480f7',(Get-TestDigest $mockRelay))
+    Set-Content -LiteralPath $app -Value $sampleReport
+    $mock.decision='pending'
+    $mock.destination=$mockRelay
+    $mock.requests=@()
+    $mock.outbound=@()
+    $mock.code=200
+    function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec,[switch]$SkipHttpErrorCheck,$StatusCodeVariable){
+        if($MaximumRedirection -ne 0 -or $Method -ne 'Post' -or $ContentType -ne 'application/json'){throw 'Unsafe request'}
+        if($Uri -eq $mockLink){
+            if($Headers.Origin -cne $mockPortal -or $Headers['X-Team'] -ne '1' -or $Headers.Authorization -cnotmatch '^Bearer [0-9a-f]{64}$'){throw 'Missing enrollment proof'}
+            Set-Variable -Scope 1 -Name $StatusCodeVariable -Value $mock.code
+            $mock.requests+=@(@{proof=$Headers.Authorization;raw=$Body;obj=($Body|ConvertFrom-Json)})
+            if($mock.fail){throw 'Offline'}
+            return @{state=$mock.decision;relay=$mock.destination}
+        }
+        if($Uri -ne "$mockRelay/v2"){throw 'Unexpected destination'}
+        $mock.outbound+=@(@{proof=$Headers.Authorization;raw=$Body;obj=($Body|ConvertFrom-Json)})
+        return @{ok=$true;version=2}
+    }
+    function Invoke-TestEvent {
+        [IO.File]::Delete("$data\state.json")
+        & $app run
+    }
+    function Get-Label { (Get-Content -Raw -LiteralPath "$data\state.json"|ConvertFrom-Json).status }
+    $testMail='Demo@example.invalid'
+    $before=$mock.reads
+    foreach($invalid in @($mockLink.Replace('team.','other.'),"$mockLink?extra=1","$mockLink/",$mockLink.Replace('https:', 'http:'))){
+        $blocked=$false
+        try{& $app prepare -TeamLink $invalid}catch{$blocked=$true}
+        Assert-True ($blocked -and !(Test-Path "$data\team.bin")) 'reject wrong team URL'
+    }
+    & $app prepare -TeamLink $mockLink
+    $digest=(Get-FileHash "$data\team.bin").Hash
+    & $app prepare -TeamLink $mockLink
+    Assert-True ($digest -eq (Get-FileHash "$data\team.bin").Hash -and $mock.requests.Count -eq 0 -and $mock.reads -eq $before) 'private configuration only, no account access or upload during setup'
+    $probeHooks[0].trustStatus='untrusted'
+    $probeHooks[1].trustStatus='untrusted'
+    & $app run
+    $probeHooks[0].trustStatus='trusted'
+    & $app run
+    $probeHooks[1].trustStatus='trusted'
+    $probeHooks[0].enabled=$false
+    & $app run
+    Assert-True ($mock.requests.Count -eq 0 -and $mock.reads -eq $before -and (Get-Label) -eq 'waiting-for-hooks') 'team request requires both enabled and trusted hooks'
+    $probeHooks[0].enabled=$true
+    $mock.fail=$true
+    & $app run
+    Assert-True ((Get-Label) -eq 'team-retry' -and $mock.outbound.Count -eq 0) 'lost response cannot trigger usage upload'
+    $mock.fail=$false
+    Invoke-TestEvent
+    $r=$mock.requests[-1]
+    Assert-True ($mock.requests.Count -eq 2 -and $r.proof -eq $mock.requests[0].proof -and $r.obj.device -eq $mock.requests[0].obj.device -and $r.obj.device -match '^[a-f0-9]{64}$') 'one proof and one device across retries'
+    Assert-True ($r.obj.action -eq 'request' -and $r.obj.email -ceq 'demo@example.invalid' -and ($r.obj.psobject.Properties.Name|Sort-Object) -join ',' -eq 'action,device,email' -and $mock.reads -eq $before -and $mock.outbound.Count -eq 0 -and (Get-Label) -eq 'team-pending') 'email and device digest only, no usage or plan while pending'
+    Assert-True ((Get-Content -Raw "$data\team.bin") -notmatch 'demo@|workers\.dev' -and (Get-Content -Raw "$data\state.json") -notmatch 'demo@|workers\.dev') 'local state never contains cleartext email or link'
+    & $app pause
+    Invoke-TestEvent
+    Assert-True ($mock.requests.Count -eq 2) 'pause stops application polling'
+    & $app resume
+    $testMail='other@example.invalid'
+    Invoke-TestEvent
+    Assert-True ($mock.requests.Count -eq 2 -and (Get-Label) -eq 'account-changed') 'account switch blocks polling'
+    $testMail='demo@example.invalid'
+    Invoke-TestEvent
+    Assert-True ($mock.requests.Count -eq 3 -and $mock.requests[-1].raw -ceq '{"action":"status"}') 'approval check omits email'
+    $mock.decision='rejected'
+    Invoke-TestEvent
+    Invoke-TestEvent
+    Assert-True ((Get-Label) -eq 'team-rejected' -and $mock.requests.Count -eq 4 -and $mock.outbound.Count -eq 0) 'no repeat after rejection'
+    & $app forget
+    $mock.decision='pending'
+    & $app prepare -TeamLink $mockLink
+    & $app run
+    $mock.decision='cancelled'
+    & $app forget
+    Assert-True ($mock.requests[-1].raw -ceq '{"action":"cancel"}' -and !(Test-Path "$data\team.bin")) 'withdraw request on forget'
+    $mock.code=409
+    & $app prepare -TeamLink $mockLink
+    & $app run
+    Assert-True ((Get-Label) -eq 'team-conflict' -and !(Test-Path "$data\device.bin")) 'duplicate blocked'
+    & $app forget
+    $mock.code=200
+    $mock.decision='pending'
+    & $app prepare -TeamLink $mockLink
+    & $app run
+    $issued=$mock.requests[-1]
+    $mock.decision='approved'
+    $mock.destination='https://wrong.example.workers.dev'
+    Invoke-TestEvent
+    Assert-True ($mock.outbound.Count -eq 0 -and !(Test-Path "$data\device.bin") -and (Get-Label) -eq 'team-retry') 'no upload to substituted relay'
+    $mock.destination=$mockRelay
+    Invoke-TestEvent
+    Assert-True ((Test-Path "$data\device.bin") -and !(Test-Path "$data\team.bin") -and (Get-Label) -eq 'sent' -and $mock.outbound.Count -eq 1) 'first report follows approval automatically'
+    $first=$mock.outbound[0]
+    Assert-True ($first.raw -notmatch 'demo@|email|binding|proof' -and $first.obj.days.Count -eq 1 -and (Get-TestDigest ($first.proof.Substring(7))) -eq $issued.obj.device -and $first.proof -ne $issued.proof) 'separate device key matches digest and usage excludes email'
+    & $app forget
 }finally{
     $env:LOCALAPPDATA=$original
     if(Test-Path -LiteralPath $homeDir){

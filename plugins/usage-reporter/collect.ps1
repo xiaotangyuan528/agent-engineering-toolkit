@@ -28,7 +28,7 @@ function Invoke-CodexRead($number, $method, $parameters) {
 try {
     $started = $process.Start()
     $process.BeginErrorReadLine()
-    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.4.0'};capabilities=@{experimentalApi=$true}}
+    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.5.0'};capabilities=@{experimentalApi=$true}}
     $process.StandardInput.WriteLine('{"method":"initialized"}')
     # Each hook runs independently. Wait for both decisions before accessing usage.
     $listed = Invoke-CodexRead 6 'hooks/list' @{}
@@ -43,6 +43,7 @@ try {
     $plan = $account.account.planType
     $email = $account.account.email
     if (!$email -or $plan -notin 'plus','pro') {throw 'Unsupported account'}
+    if ($IdentityOnly) { return }
     $officialFailed=$false
     try{$usage = Invoke-CodexRead 3 'account/usage/read' @{}}catch{$usage=$null;$officialFailed=$true}
     $days = @($usage.dailyUsageBuckets | Where-Object { $_.startDate -and $null -ne $_.tokens } | Sort-Object startDate | Select-Object -Last 90 | ForEach-Object { @{d=$_.startDate;n=$_.tokens} })

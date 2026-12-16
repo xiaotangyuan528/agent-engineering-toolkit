@@ -1,10 +1,11 @@
 #Requires -Version 7.2
-param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide')][string]$Mode='run')
+param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare')][string]$Mode='run',[string]$TeamLink)
 $ErrorActionPreference='Stop'
 $dir=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
 [void][IO.Directory]::CreateDirectory($dir)
 $state="$dir\state.json"
 $device="$dir\device.bin"
+$join="$dir\team.bin"
 $pending="$dir\pending.json"
 $paused="$dir\paused"
 $legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
@@ -15,11 +16,73 @@ function Save-Json($path,$value){
 }
 function Hash-Value([string]$s){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).ToLowerInvariant()}
 function Secret-Text($s){[Net.NetworkCredential]::new('', $s).Password}
-function Get-SecretFile { (Secret-Text (Get-Content -Raw $device | ConvertTo-SecureString))|ConvertFrom-Json }
-function Save-Secret($obj){
+function Get-SecretFile($path=$device){ (Secret-Text (Get-Content -Raw -LiteralPath $path | ConvertTo-SecureString))|ConvertFrom-Json }
+function Save-Secret($obj,$path=$device){
     $sec=ConvertTo-SecureString ($obj|ConvertTo-Json -Compress) -AsPlainText -Force
-    [IO.File]::WriteAllText("$device.tmp",($sec|ConvertFrom-SecureString))
-    [IO.File]::Move("$device.tmp",$device,$true)
+    [IO.File]::WriteAllText("$path.tmp",($sec|ConvertFrom-SecureString))
+    [IO.File]::Move("$path.tmp",$path,$true)
+}
+# Digests pin the approved origins without publishing a team URL or link.
+function Get-TeamOrigin([string]$link){
+    if($link -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z'){throw 'Invalid team link.'}
+    $origin=([uri]$link).GetLeftPart('Authority')
+    if((Hash-Value $origin) -cne 'bab5c075a6c488509327b1c337af52b822ebb09f3324700a3da1d28e6ed9b14c'){throw 'Unrecognized team site.'}
+    return $origin
+}
+function Test-TeamRelay([string]$relay){
+    return ($relay -cmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\z' -and
+        (Hash-Value $relay) -ceq '3227aaea42047af23d00b3addd9aff18de47d8a81e2b543ce03f4e305a1480f7')
+}
+function New-TeamSecret {
+    [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+}
+function Invoke-TeamRequest($entry,$payload){
+    $origin=Get-TeamOrigin $entry.link
+    $headers=@{Authorization="Bearer $($entry.proof)";Origin=$origin;'X-Team'='1'}
+    $body=$payload | ConvertTo-Json -Compress
+    $result=Invoke-RestMethod -Method Post -Uri $entry.link -Headers $headers -ContentType 'application/json' -Body $body `
+        -MaximumRedirection 0 -TimeoutSec 12 -SkipHttpErrorCheck -StatusCodeVariable httpCode
+    if($httpCode -eq 409){return @{state='conflict'}}
+    if($httpCode -eq 404){return @{state='invalid'}}
+    if($httpCode -ne 200 -or !$result.state){throw 'Team request unavailable.'}
+    return $result
+}
+function Update-TeamEnrollment {
+    $entry=Get-SecretFile $join
+    if($entry.terminal){Mark-State ('team-'+$entry.terminal) 360;return $false}
+    $identity=Read-ApprovedUsage -IdentityOnly
+    if(!$identity){Mark-State 'waiting-for-hooks' 0;return $false}
+    $address=$identity.email.Trim().ToLowerInvariant()
+    $binding=Hash-Value "$($entry.key)|$address"
+    if($entry.binding -and $entry.binding -cne $binding){Mark-State 'account-changed' 1;return $false}
+    if(!$entry.binding){
+        $entry.binding=$binding
+        Save-Secret $entry $join
+    }
+    # A retry after a lost response uses the original proof and device digest.
+    $payload=if($entry.requested){@{action='status'}}else{@{action='request';email=$address;device=(Hash-Value $entry.key)}}
+    $result=Invoke-TeamRequest $entry $payload
+    switch -CaseSensitive ($result.state){
+        'approved' {
+            if(!(Test-TeamRelay $result.relay)){throw 'Unrecognized reporting service.'}
+            Save-Secret @{url=$result.relay;key=$entry.key;binding=$binding;team=$true}
+            [IO.File]::Delete($join)
+            Mark-State 'bound' 0
+            return $true
+        }
+        {$_ -cin 'pending','paused'} {
+            if(!$entry.requested){$entry.requested=$true;Save-Secret $entry $join}
+            Mark-State ('team-'+$result.state) 0.25
+            return $false
+        }
+        {$_ -cin 'cancelled','expired','rejected','revoked','invalid','conflict'} {
+            $entry.terminal=$result.state
+            Save-Secret $entry $join
+            Mark-State ('team-'+$result.state) 360
+            return $false
+        }
+        default { throw 'Invalid approval response.' }
+    }
 }
 function Post-Report($address,$token,$payload){
     $res=Invoke-RestMethod -Method Post -Uri $address -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $payload -MaximumRedirection 0 -TimeoutSec 12
@@ -43,10 +106,11 @@ function Get-OfficialSummary($sample){
     if($days.Count){$total=[long]0;foreach($n in $days.Values){$total+=$n}}
     return @{date=$date;today=$days[$date];monthKnown=$total;reportedDays=$days.Count;plan=$sample.plan;windowUsedPct=$sample.p}
 }
-function Read-ApprovedUsage {
+function Read-ApprovedUsage([switch]$IdentityOnly){
     $approvedHooks=$false
     . "$PSScriptRoot\collect.ps1"
     if(!$approvedHooks){return $null}
+    if($IdentityOnly){return @{email=$email}}
     return @{email=$email;plan=$plan;snapshot=$snapshot;officialFailed=$officialFailed}
 }
 function Mask-Account([string]$address){
@@ -74,12 +138,26 @@ if($Mode -eq 'status'){
         if($identityDevice.identify){"Device reference: $(Device-Ref $identityDevice)"}
         if($identityDevice.clearPending){"Removal pending. Run hide again when online."}
     }
+    if(Test-Path $join){'Team installation configured. Only the owner can approve your application.'}
     if(Test-Path $state){Get-Content $state}
     "Paused: $(Test-Path $paused) | Bound: $(Test-Path $device) | Pending: $(Test-Path $pending)"
     return
 }
 try{$lock=[IO.File]::Open("$dir\gate",'OpenOrCreate','ReadWrite','None')}catch{if($Mode -ne 'run'){throw 'Busy. Retry later.'};return}
 try{
+    if($Mode -eq 'prepare'){
+        $origin=Get-TeamOrigin $TeamLink
+        if((Test-Path $device) -or (Test-Path $legacy) -or (Test-Path $pending)){throw 'Already bound. Keep the existing enrollment.'}
+        if(Test-Path $join){
+            $existing=Get-SecretFile $join
+            if($existing.link -cne $TeamLink -or $existing.terminal){throw 'Review the previous team request in usage.cmd first.'}
+            return
+        }
+        Save-Secret @{link=$TeamLink;proof=(New-TeamSecret);key=(New-TeamSecret);binding='';requested=$false;terminal=''} $join
+        if(!(Test-Path $state)){[IO.File]::Delete($paused)}
+        Mark-State 'waiting-for-hooks' 0
+        return
+    }
     if($Mode -eq 'pause'){[IO.File]::WriteAllText($paused,'paused');return}
     if($Mode -eq 'forget'){[IO.File]::WriteAllText($paused,'paused')}
     if($Mode -in 'identify','hide','forget' -and (Test-Path $device)){
@@ -116,12 +194,23 @@ try{
     if($Mode -eq 'hide'){return}
     if($Mode -eq 'identify'){throw 'Bind a device first'}
     if($Mode -eq 'forget'){
-        foreach($path in $device,$pending,$state,"$device.tmp","$pending.tmp","$state.tmp"){[IO.File]::Delete($path)}
+        if((Test-Path $join) -and !(Test-Path $device)){
+            $entry=Get-SecretFile $join
+            if($entry.binding -and !$entry.terminal){
+                try{
+                    $decision=Invoke-TeamRequest $entry @{action='cancel'}
+                    if($decision.state -notin 'cancelled','expired','invalid','rejected','revoked','approved','paused'){throw 'Retry'}
+                    if($decision.state -in 'approved','paused'){Write-Host 'Already approved. Ask the owner to revoke the device.'}
+                }catch{throw 'Withdrawal pending. Stay paused and retry when online.'}
+            }
+        }
+        foreach($path in $device,$join,$pending,$state,"$join.tmp","$device.tmp","$pending.tmp","$state.tmp"){[IO.File]::Delete($path)}
         [IO.File]::WriteAllText($paused,'paused')
         return
     }
     if($Mode -eq 'resume'){[IO.File]::Delete($paused);return}
     if($Mode -eq 'bind'){
+        if(Test-Path $join){throw 'Review the previous team request in usage.cmd first.'}
         if((Test-Path $device) -or (Test-Path $legacy)){throw 'Already bound. Keep the existing enrollment.'}
         $url=(Read-Host '团队提供的 HTTPS 中转地址 (workers.dev)').Trim().TrimEnd('/')
         if($url -notmatch '^https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$'){throw 'Invalid workers.dev URL'}
@@ -145,6 +234,11 @@ try{
     if((Test-Path $state) -and (Get-Content $state -Raw|ConvertFrom-Json).next -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()){return}
     $stage='read-failed'
     Mark-State 'checking' 5
+    if((Test-Path $join) -and !(Test-Path $device)){
+        $stage='team-retry'
+        if(!(Update-TeamEnrollment)){return}
+        $stage='read-failed'
+    }
     $account=Read-ApprovedUsage
     if(!$account){Mark-State 'waiting-for-hooks' 0;return}
     $snapshot=$account.snapshot
@@ -157,6 +251,7 @@ try{
     }
     $stage='binding-failed'
     $cfg=Get-SecretFile
+    if($cfg.team -and !(Test-TeamRelay $cfg.url)){throw 'Unrecognized reporting service.'}
     if((Hash-Value "$($cfg.key)|$($email.ToLowerInvariant())") -ne $cfg.binding){
         Mark-State 'account-changed' 60
         if($cfg.identify){try{Send-Identity $cfg changed}catch{}}
@@ -201,9 +296,9 @@ try{
     if($snapshot.state -eq 'ok'){Mark-State 'sent' 360 $snapshot.days.Count}else{Mark-State $snapshot.state 60 $snapshot.days.Count}
 }catch{
     if($Mode -ne 'run'){
-        if($_.Exception.Message -in 'Review SessionStart and Stop first.','Review both hooks first.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}
+        if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Review SessionStart and Stop first.','Review both hooks first.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}
         throw 'Operation failed. Check your sign-in, code, network and endpoint.'
     }
     if(!$stage){$stage='check-local-state'}
-    Mark-State $stage 20
+    if($stage -eq 'team-retry'){Mark-State $stage 1}else{Mark-State $stage 20}
 }finally{$lock.Dispose()}

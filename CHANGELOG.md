@@ -1,5 +1,11 @@
 # Changelog
 
+## Usage Reporter 0.5.0
+
+- Add opt-in team setup via a shared installation link. The public installer still defaults to local summaries.
+- Submit the Codex login email and device digest only after both hooks have been reviewed. Wait for an owner decision before reporting usage.
+- Support withdrawal, preserve existing enrollments and stop on account changes or rejection.
+
 ## Usage Reporter 0.4.0
 
 - Register the Windows reporter as a second independent Codex plugin.

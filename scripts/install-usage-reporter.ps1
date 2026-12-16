@@ -1,14 +1,26 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param()
+param([string]$TeamLink)
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Windows.' }
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.4.0'
-$bundleSha = 'c00e2f379e3bc2ad17e2c092bc968a9a73585c8728221ce3078a8802288c2169'
+$version = '0.5.0'
+$bundleSha = 'eca9806bbd581c6731efdf66b539b8002ac36a42b3a2df6123fb20b2ac64ead1'
+if ($PSBoundParameters.ContainsKey('TeamLink')) {
+    if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
+    $origin = ([uri]$TeamLink).GetLeftPart('Authority')
+    $pin = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($origin))).ToLowerInvariant()
+    if ($pin -cne 'bab5c075a6c488509327b1c337af52b822ebb09f3324700a3da1d28e6ed9b14c') { throw 'Unrecognized team site.' }
+    Write-Output "已选择团队安装。本人审核 SessionStart 和 Stop 后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
+    Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。'
+    $storage = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
+    if ((Test-Path -LiteralPath (Join-Path $storage 'device.bin')) -or (Test-Path -LiteralPath (Join-Path $storage 'pending.json'))) {
+        throw 'An existing device or upload was found. Keep the current enrollment.'
+    }
+}
 $codex = (Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (!$codex) {
     $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
@@ -48,10 +60,10 @@ if (@($catalog.installed | Where-Object { $_.name -eq 'usage-reporter' -and $_.p
     throw 'Legacy reporter detected. Keep the existing enrollment. Do not run two reporters.'
 }
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cne $version))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
-if (!$installed.Count) {
+if (!$installed.Count -or $installed[0].version -cne $version) {
     $registered = @((Read-CodexPluginData -Arguments @('marketplace','list')).marketplaces |
         Where-Object { $_.name -ceq $market })
     if (!$registered.Count) {
@@ -60,7 +72,7 @@ if (!$installed.Count) {
         $catalog = Read-CodexPluginData -Arguments @('list','--available','--marketplace',$market)
     }
     $found = @($catalog.available | Where-Object { $_.pluginId -ceq $plugin })
-    if (!$found.Count) {
+    if (!$found.Count -or $found[0].version -cne $version) {
         $previous = @(@($catalog.installed) + @($catalog.available) |
             Where-Object { $_.marketplaceName -ceq $market } | Select-Object -First 1)
         $origin = $previous[0].marketplaceSource
@@ -69,9 +81,9 @@ if (!$installed.Count) {
         }
         $null = Read-CodexPluginData -Arguments @('marketplace','upgrade',$market)
         $catalog = Read-CodexPluginData -Arguments @('list','--available','--marketplace',$market)
-        $found = @($catalog.available | Where-Object { $_.pluginId -ceq $plugin })
+        $found = @(@($catalog.installed) + @($catalog.available) | Where-Object { $_.pluginId -ceq $plugin })
     }
-    if ($found.Count -ne 1 -or $found[0].version -cne $version) {
+    if ($found.Count -ne 1) {
         throw 'Register the official agent-engineering-toolkit marketplace or refresh its Git snapshot first.'
     }
     Test-ReporterBundle $found[0].source.path
@@ -84,6 +96,12 @@ if ($ready.Count -ne 1) { throw 'Codex has not enabled the expected plugin.' }
 $cache = Join-Path $homeDir "plugins\cache\$market\usage-reporter\$version"
 Test-ReporterBundle $cache
 Write-Output "Installed and verified $plugin $version"
-Write-Output 'No account data was read or sent by this installer. Reporting to a team requires separate local enrollment.'
+if ($TeamLink) {
+    & (Join-Path $cache 'report.ps1') -Mode prepare -TeamLink $TeamLink
+    Write-Output '团队接入已配置。安装器未读取账号或发送申请。本人审核两项 Hook 后，在下次会话事件自动申请。'
+    if (Test-Path -LiteralPath (Join-Path $storage 'paused')) { Write-Output '先前已暂停。本人在 usage.cmd 中选择恢复后才会申请。' }
+} else {
+    Write-Output 'No account data was read or sent by this installer. No team settings were added.'
+}
 Write-Output "Optional local controls: $(Join-Path $cache 'usage.cmd')"
 Write-Output 'In Codex Settings > Hooks, review SessionStart and Stop yourself. Start a new chat after both approvals.'
