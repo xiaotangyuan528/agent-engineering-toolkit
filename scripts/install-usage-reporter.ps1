@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.5.0'
-$bundleSha = 'eca9806bbd581c6731efdf66b539b8002ac36a42b3a2df6123fb20b2ac64ead1'
+$version = '0.5.1'
+$bundleSha = '8ca10e96285ce105ea45871e17f32bce2ae796e92183fb055482303d68b1a275'
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
     $origin = ([uri]$TeamLink).GetLeftPart('Authority')
@@ -60,7 +60,7 @@ if (@($catalog.installed | Where-Object { $_.name -eq 'usage-reporter' -and $_.p
     throw 'Legacy reporter detected. Keep the existing enrollment. Do not run two reporters.'
 }
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
 if (!$installed.Count -or $installed[0].version -cne $version) {

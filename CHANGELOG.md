@@ -1,5 +1,9 @@
 # Changelog
 
+## Usage Reporter 0.5.1
+
+- Select one Node.js executable on Windows systems with multiple runtimes when the bundled runtime is unavailable.
+
 ## Usage Reporter 0.5.0
 
 - Add opt-in team setup via a shared installation link. The public installer still defaults to local summaries.

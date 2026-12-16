@@ -272,7 +272,7 @@ try{
         }
         $env:METER_PIN=$cfg.pin
         $nodePath=Join-Path (Split-Path (Split-Path $PSHOME)) 'node\bin\node.exe'
-        if(!(Test-Path $nodePath)){ $nodePath=(Get-Command node.exe -CommandType Application).Source }
+        if(!(Test-Path $nodePath)){ $nodePath=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source }
         $sample= & $nodePath "$PSScriptRoot\local.mjs" | ConvertFrom-Json
         if($sample.state -eq 'ok' -and $sample.identity){
             if(!$cfg.pin){
