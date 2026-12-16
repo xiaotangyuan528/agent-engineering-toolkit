@@ -2,12 +2,17 @@ from pathlib import Path
 import ast
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 
 from build import NAMES, PLUGIN, RESOURCES, ROOT
+
+# The DOCX test deliberately uses Chinese filenames, also on English Windows runners.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 REPORTER = ROOT / "plugins/usage-reporter"
 
@@ -133,7 +138,8 @@ def docx_check():
         fence = chr(96) * 3
         source.write_text("# 中文标题\n## Heading two\n普通 mixed **加粗** *斜体*\n| 名称 | Value |\n|---|---|\n| 中文 | true |\n- 项目\n1. 序号\n"
                           + fence + "cpp\nint main() {\n    return 0;\n}\n" + fence, encoding="utf-8")
-        subprocess.run([sys.executable, str(script), str(source), "-o", str(output)], check=True)
+        subprocess.run([sys.executable, str(script), str(source), "-o", str(output)], check=True,
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         document = Document(output)
         require([p.style.name for p in document.paragraphs][:2] == ["Heading 1", "Heading 2"], "wrong headings")
         require(document.paragraphs[0].text == "中文标题", "wrong Chinese title")
