@@ -1,0 +1,10 @@
+{
+  "name": "usage-reporter",
+  "version": "0.4.0",
+  "description": "适用于 Windows 版 Codex 和 Plus / Pro 账号。亲自审核 SessionStart、Stop 后在本机保存官方用量摘要。只有本人另外选择绑定团队服务，才上报按日统计。支持暂停、恢复和解绑。",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "团队用量统计",
+    "shortDescription": "默认本机统计，可选择接入团队看板"
+  }
+}

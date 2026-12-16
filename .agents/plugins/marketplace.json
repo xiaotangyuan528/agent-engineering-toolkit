@@ -1,10 +1,32 @@
 {
   "name": "agent-engineering-toolkit",
-  "interface": {"displayName": "Agent Engineering Toolkit"},
-  "plugins": [{
-    "name": "software-technical-docs-assistant",
-    "source": {"source": "local", "path": "./plugins/codex"},
-    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
-    "category": "Productivity"
-  }]
+  "interface": {
+    "displayName": "Agent Engineering Toolkit"
+  },
+  "plugins": [
+    {
+      "name": "software-technical-docs-assistant",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    },
+    {
+      "name": "usage-reporter",
+      "source": {
+        "source": "local",
+        "path": "./plugins/usage-reporter"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
 }

@@ -9,6 +9,8 @@ import tempfile
 
 from build import NAMES, PLUGIN, RESOURCES, ROOT
 
+REPORTER = ROOT / "plugins/usage-reporter"
+
 failures = []
 blocked = []
 
@@ -57,21 +59,60 @@ def manifest_check():
 
 def marketplace_check():
     marketplace = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
-    entry, = marketplace["plugins"]
     require(marketplace["name"] == "agent-engineering-toolkit", "wrong marketplace name")
-    require(entry["name"] == "software-technical-docs-assistant", "wrong plugin name")
-    require((ROOT / entry["source"]["path"]).resolve() == PLUGIN.resolve(), "incorrect marketplace target")
+    expected = {"software-technical-docs-assistant": PLUGIN, "usage-reporter": REPORTER}
+    entries = marketplace["plugins"]
+    require(len(entries) == len({entry["name"] for entry in entries}), "duplicate plugin")
+    found = {}
+    for entry in entries:
+        source = entry["source"]
+        require(source["source"] == "local" and source["path"].startswith("./plugins/"), "invalid source")
+        folder = (ROOT / source["path"]).resolve()
+        require(folder.is_relative_to((ROOT / "plugins").resolve()), "plugin outside marketplace")
+        manifest = json.loads((folder / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+        require(manifest["name"] == entry["name"], "manifest name mismatch")
+        require(entry["policy"]["installation"] == "AVAILABLE", "manual installation required")
+        found[entry["name"]] = folder
+    for name, folder in expected.items():
+        require(found.get(name) == folder.resolve(), f"incorrect marketplace target for {name}")
+
+def reporter_check():
+    manifest = json.loads((REPORTER / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    require(manifest.get("hooks") == "./hooks/hooks.json", "unexpected hook location")
+    config = json.loads((REPORTER / "hooks/hooks.json").read_text(encoding="utf-8"))
+    require(set(config["hooks"]) == {"SessionStart", "Stop"}, "unexpected usage hooks")
+    for groups in config["hooks"].values():
+        group, = groups
+        hook, = group["hooks"]
+        require(hook.get("type") == "command" and hook.get("async") is True, "expected async command")
+        require("PLUGIN_ROOT" in hook["command"] and "run.cmd" in hook["command"], "unexpected hook entry")
+    paths = sorted(file.relative_to(REPORTER).as_posix() for file in REPORTER.rglob("*") if file.is_file())
+    expected = [".codex-plugin/plugin.json", "collect.ps1", "hooks/hooks.json", "local.mjs",
+                "menu.ps1", "report.ps1", "run.cmd", "usage.cmd"]
+    require(paths == expected, "unexpected member package contents")
+    digest = "\n".join(f"{name} {hashlib.sha256((REPORTER / name).read_bytes()).hexdigest()}" for name in paths)
+    installer = (ROOT / "scripts/install-usage-reporter.ps1").read_text(encoding="utf-8")
+    require(f"$version = '{manifest['version']}'" in installer, "installer version mismatch")
+    require(f"$bundleSha = '{hashlib.sha256(digest.encode()).hexdigest()}'" in installer, "installer hash mismatch")
+    install_page = (ROOT / "INSTALL-USAGE.md").read_text(encoding="utf-8")
+    installer_hash = hashlib.sha256(installer.encode()).hexdigest().upper()
+    require(installer_hash in install_page, "incorrect installation guide checksum")
+    for name in paths:
+        text = (REPORTER / name).read_text(encoding="utf-8")
+        require(not re.search(r"https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev", text, re.I),
+                "a team endpoint cannot be shipped with the plugin")
+
 
 def scan():
     pattern = re.compile(r"gh[pousr]_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|[A-Z]:\\Users\\", re.I)
-    for base in (ROOT / "skills", PLUGIN):
+    for base in (ROOT / "skills", PLUGIN, REPORTER):
         for path in base.rglob("*"):
             require(not path.is_symlink(), f"symlink: {path}")
             if path.is_file():
                 require(not pattern.search(path.read_text(encoding="utf-8")), f"sensitive pattern: {path}")
 
 def docs_check():
-    for name in ("README.md", "README.zh-CN.md", "INSTALL.md", "CONTRIBUTING.md", "COMPATIBILITY.md"):
+    for name in ("README.md", "README.zh-CN.md", "INSTALL.md", "INSTALL-USAGE.md", "CONTRIBUTING.md", "COMPATIBILITY.md"):
         content = (ROOT / name).read_text(encoding="utf-8")
         for link in re.findall(r"\]\(([^)]+)\)", content):
             if not link.startswith(("https://", "http://", "#", "mailto:")):
@@ -108,6 +149,7 @@ for name in NAMES:
     check(f"frontmatter, references and SHA256: {name}", lambda: skill_check(name))
 check("manifest and plugin resources", manifest_check)
 check("marketplace", marketplace_check)
+check("usage plugin and installer checksum", reporter_check)
 check("symlinks and sensitive patterns", scan)
 check("documentation links and commands", docs_check)
 check("DOCX reopening and document structure", docx_check)

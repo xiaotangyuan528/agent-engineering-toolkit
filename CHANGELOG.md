@@ -1,5 +1,15 @@
 # Changelog
 
+## Usage Reporter 0.4.0
+
+- Register the Windows reporter as a second independent Codex plugin.
+- Add an installer that checks file hashes and leaves both hooks for manual review.
+- Show local daily and monthly usage summaries. Team reporting requires separate consent.
+
+## Documentation assistant 2.2.1
+
+- Focus the handoff assistant on source documentation and review.
+
 ## 2.2.0
 
 - Build a self-contained Codex plugin with regular files and a versioned manifest.

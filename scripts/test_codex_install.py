@@ -1,5 +1,6 @@
 """Install and verify the built plugin in a disposable CI runner."""
 import json
+import sys
 import os
 import shutil
 import subprocess
@@ -16,7 +17,11 @@ plugin_id = "software-technical-docs-assistant@agent-engineering-toolkit"
 subprocess.run([cli, "plugin", "marketplace", "add", str(ROOT)], check=True)
 subprocess.run([cli, "plugin", "add", plugin_id, "--json"], check=True)
 print("PASS Codex Marketplace and plugin install")
-process = subprocess.Popen([cli, "app-server", "--stdio"], stdin=subprocess.PIPE,
+reporter_id = "usage-reporter@agent-engineering-toolkit"
+subprocess.run([cli, "plugin", "add", reporter_id, "--json"], check=True)
+if sys.platform == "win32":
+    subprocess.run(["pwsh", "-NoProfile", "-File", str(ROOT / "scripts/test_usage_reporter.ps1")], check=True)
+process = subprocess.Popen([cli, "app-server"], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True, encoding="utf-8")
 try:
     def call(identifier, method, params):
@@ -36,6 +41,13 @@ try:
     if seen != set(NAMES):
         raise SystemExit(f"FAIL plugin skill discovery: {sorted(seen)}")
     print("PASS Codex discovered both installed plugin skills")
+    hooks = call(3, "hooks/list", {})["data"][0]["hooks"]
+    reporter_hooks = [h for h in hooks if h.get("pluginId") == reporter_id]
+    if len(reporter_hooks) != 2 or {h["eventName"] for h in reporter_hooks} != {"sessionStart", "stop"}:
+        raise SystemExit("FAIL unexpected reporter hooks")
+    if any(h.get("trustStatus") != "untrusted" for h in reporter_hooks):
+        raise SystemExit("FAIL reviewer consent was not required")
+    print("PASS both usage hooks await member approval")
 finally:
     process.terminate()
     process.wait(timeout=10)

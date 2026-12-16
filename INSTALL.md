@@ -1,6 +1,8 @@
 # Installation
 
-## Codex Plugin
+For the Windows usage plugin, use the [Usage Reporter installation guide](INSTALL-USAGE.md). The remaining instructions apply to the documentation assistant.
+
+## Software Technical Docs Assistant for Codex
 
 ```bash
 codex plugin marketplace add xiaotangyuan528/agent-engineering-toolkit

@@ -1,4 +1,19 @@
-# 软件技术交接助手
+# Agent Engineering Toolkit
+
+团队共用的 Codex 插件市场。按需安装任意一个插件，两个插件互相独立。
+
+| 插件 | 用途 | 安装 |
+| --- | --- | --- |
+| 团队用量统计 | Windows 版 Codex 的个人 Token 统计，可选接入团队看板 | [发给 Codex 的安装链接](INSTALL-USAGE.md) |
+| 软件技术交接助手 | 基于具体版本撰写技术交接文档，按需审查 | [安装技术交接助手](INSTALL.md) |
+
+### 安装用量统计
+
+> 请帮我安装这个 Windows 用量统计插件，两个 Hook 留给我本人审批。https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
+
+安装后，在「设置 → Hooks」核对并审核 `SessionStart` 和 `Stop`。默认只在本机统计。主动绑定前不会向任何团队发送数据。查看[安装、权限、暂停和移除说明](INSTALL-USAGE.md)。
+
+## 软件技术交接助手
 
 基于固定 Git 提交，为接手维护的研发编写一份 Markdown。先讲用途与架构，再用一个典型场景串起流程，最后链接到关键文件、函数、异常分支和源码依据。
 

@@ -1,4 +1,19 @@
-# Software Technical Docs Assistant
+# Agent Engineering Toolkit
+
+[中文说明](README.zh-CN.md) · [Windows 用量统计安装入口](INSTALL-USAGE.md)
+
+Install plugins independently from the `agent-engineering-toolkit` Codex marketplace.
+
+| Plugin | Purpose | Get started |
+| --- | --- | --- |
+| **Usage Reporter** | Personal token summaries in Codex for Windows. Team reporting requires separate opt-in. | [Windows installation guide](INSTALL-USAGE.md) |
+| **Software Technical Docs Assistant** | Source-based handoff writing and review | [Plugin or standalone skills](INSTALL.md) |
+
+### Usage Reporter for Windows
+
+Send [the shared installation link](https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md) to Codex and ask it to install the plugin. Review `SessionStart` and `Stop` yourself in Settings → Hooks. Start a new session after approving both. No team address or member credential is bundled.
+
+## Software Technical Docs Assistant
 
 Write a source-grounded engineering handoff for maintainers, then request a separate review when needed. The Codex plugin and the standalone distribution each include two skills.
 
