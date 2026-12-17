@@ -1,5 +1,10 @@
 # Changelog
 
+## Usage Reporter 0.10.2
+
+- Estimate new usage in conversations started under the previous binding. Count only requests after the rebind and inside the enabled source window. A return to the old account in the same conversation can overestimate usage.
+- Keep the current account check, source categories and daily limit. Refresh the local estimate once on a rebind upgrade without querying official usage again. Use `-KeepSchedule` to update only an existing task's plugin path.
+
 ## Usage Reporter 0.10.1
 
 - Treat a member’s explicit team installation request as the action to enable daily Windows reporting. Remove the extra plugin dialog. Keep paused members paused.

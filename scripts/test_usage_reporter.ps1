@@ -21,7 +21,7 @@ try{
     $lib=$lib.Substring($lib.IndexOf('function Get-MeterConsentScope'),$lib.IndexOf('function Get-MeterTaskOwner')-$lib.IndexOf('function Get-MeterConsentScope'))
     $lib+=@'
 function Get-MeterBundleHash { return $mock.bundle }
-function Enable-MeterSchedule {
+function Enable-MeterSchedule([switch]$ExistingOnly) {
     if(!$mock.grant){return $false}
     Save-Secret @{v=1;seed=('e'*64);scope=(Get-MeterConsentScope);bundle=$mock.bundle} $permitFile
     [IO.File]::Delete($paused)
@@ -522,6 +522,18 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1 -and $afterRepair.localOnly -and $afterRepair.local[0].n -eq 31 -and !$afterRepair.checked -and !$afterRepair.days.Count -and $null -eq $afterRepair.p) '0.9.0 same-day repair attaches local evidence without a second usage or rate read'
     & $app run
     Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1 -and !(Read-TestDay).repair -and (Read-TestDay).summary.windowUsedPct -eq 23) 'same-day repair is idempotent and preserves the previous official summary'
+    $rebound=Read-SampleDevice
+    $rebound|Add-Member -NotePropertyName previousPin -NotePropertyValue ('b'*64) -Force
+    Save-SampleDevice $rebound
+    $mock.clock=$mock.clock.AddSeconds(3)
+    Set-Content -LiteralPath "$homeDir\local.mjs" -Value ($scanner.Replace('n:30,i:25','n:38,i:33').Replace(',25,5,15',',33,5,15'))
+    $slot=(Read-TestDay).next
+    & $app update
+    & $app run
+    $estimate=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+2 -and $estimate.localOnly -and
+        $estimate.local[0].n -eq 38 -and !$estimate.days.Count -and !$estimate.checked -and $null -eq $estimate.p -and
+        (Read-TestDay).next -eq $slot -and (Read-TestDay).summary.windowUsedPct -eq 23) 'rebind upgrade refreshes only local numbers once and preserves the next slot'
     Assert-True (($mock.v3.data -join '') -notmatch 'seed|cadence|nextSample|waiting|probe|verified-return') 'never transmit scheduling data or the thread probe'
     $env:CODEX_THREAD_ID=$savedThread
     $busy=[IO.File]::Open("$data\gate",'Open','ReadWrite','None')

@@ -1,7 +1,7 @@
 {
   "name": "usage-reporter",
-  "version": "0.10.1",
-  "description": "Windows 版 Codex，支持 Plus 和 Pro。成员主动安装团队版后默认启用 Windows 每日计划任务，无需打开对话。团队安装提交登录邮箱，管理员批准后首次采集，以后每天错峰。最多 90 条官方日用量，近 31 天同账号本机按 OpenAI、Custom、其他和未知来源分类。可暂停或关闭分类。未绑定的公开安装仅支持本机统计。",
+  "version": "0.10.2",
+  "description": "Windows 版 Codex，支持 Plus 和 Pro。团队安装提交登录邮箱并启用每日计划任务，管理员批准后首次采集，以后每天错峰。最多 90 条官方日用量，近 31 天本机按 OpenAI、Custom、其他和未知来源分类。换绑后继续使用的旧对话按时间暂估。可暂停或关闭分类。未绑定的公开安装仅支持本机统计。",
   "interface": {
     "displayName": "团队用量统计",
     "shortDescription": "绑定后采集一次，此后每天错峰，无需 Hook"

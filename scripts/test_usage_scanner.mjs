@@ -18,13 +18,13 @@ const source=(rows,name='thread.jsonl',folder='sessions')=>({rows,folder,name})
 async function run(input,pin,thread=th,boundAt=0,previousPin='',groupSince=0,sourceSince=0){
  const root=mkdtempSync(join(tmpdir(),'meter-usage-')),files=[],dirs=new Set()
  try{
-  for(const {rows,name,folder} of input){
+  for(const {rows,name,folder,mtime=now} of input){
    const dir=join(root,folder),file=join(dir,name)
    assert.ok(resolve(file).startsWith(resolve(root)+sep))
    mkdirSync(dir,{recursive:true});dirs.add(dir)
    const bytes=Buffer.from(rows.map(x=>typeof x==='string'?x:JSON.stringify(x)).join('\n')+'\n')
    writeFileSync(file,name.endsWith('.zst')?zstdCompressSync(bytes):bytes);files.push(file)
-   utimesSync(file,now/1000,now/1000)
+   utimesSync(file,mtime/1000,mtime/1000)
   }
   return await scan(root,thread,pin,now,boundAt,previousPin,groupSince,sourceSince)
  }finally{
@@ -241,4 +241,53 @@ test('a scheduled read matches only the authenticated account without any live t
   assert.equal((await scan(root,'','another',now)).local.length,0)
   assert.equal((await scan(root,'',pin,now,0,pin)).local.length,0)
  }finally{unlinkSync(path);rmdirSync(dir);rmdirSync(root)}
+})
+
+const cut=Date.parse(fileStamp(10))
+const replacement=(await sample([mt({creator_user_id:'replacement'}),lr(1,'pin',10)])).identity
+const afterChange=(pages,from=cut)=>run(pages,replacement,'',cut,pin,now,from)
+test('a resumed thread contributes only after replacement, including later segments and mirrors',async()=>{
+ const old=source([mt(),lr(1,'before',900),ev(1,900,900),settings(9),lr(10,'first',100),ev(10,1000,100)],'z.jsonl')
+ const segment=[mt({timestamp:fileStamp(11)}),settings(12),lr(13,'more',80),ev(13,1080,80),
+  settings(14,'custom'),lr(15,'extra',50),ev(15,1130,50)]
+ const pages=[source(segment,'a.jsonl'),source(segment,'copy.jsonl.zst','archived_sessions'),old,
+  source([mt({id:'fresh',creator_user_id:'replacement'}),ev(16,40,40)],'fresh.jsonl')]
+ const r=await afterChange(pages)
+ assert.equal(r.identity,replacement)
+ assert.equal(sum(r),270)
+ const byRoute=route=>r.local[0].b.filter(g=>g[1]===route).reduce((s,g)=>s+g[5]+g[6],0)
+ assert.equal(byRoute('O'),220);assert.equal(byRoute('C'),50)
+ assert.equal(sum(await afterChange(pages.slice(0,3))),230)
+ assert.equal(sum(await afterChange([old],Date.parse(fileStamp(11)))),0)
+ assert.doesNotMatch(JSON.stringify(r.local),/replacement|before|extra|member|test-1|[a-f0-9]{64}/)
+})
+test('an earlier account cannot become the signed-in identity or authorize unrelated conversations',async()=>{
+ const old=source([mt(),ev(11,500,500)])
+ const excluded=[
+  source([mt({timestamp:fileStamp(11),id:'new-old'}),ev(12,500,500)],'new-old.jsonl'),
+  source([mt({id:'other',creator_user_id:'unrelated'}),ev(12,500,500)],'other.jsonl'),
+  source([mt({id:'other-space',creator_account_id:'other'}),ev(12,500,500)],'workspace.jsonl'),
+  source([mt({id:'unknown',account_scoped:false}),ev(12,500,500)],'anon.jsonl')]
+ assert.equal(sum(await afterChange(excluded)),0)
+ assert.equal(sum(await afterChange([...excluded,old])),500)
+ assert.equal(sum(await run([old],replacement,'',0,pin,now,cut)),0)
+ assert.equal(sum(await run([old],replacement,'',cut,'',now,cut)),0)
+ assert.equal(sum(await run([old],replacement,'',cut,pin)),0)
+ assert.equal(sum(await run([old],pin,'',cut,pin,now,cut)),0)
+ assert.equal(sum(await run([old],'',th,cut,pin,now,cut)),0)
+})
+test('replacement excludes cumulative changes straddling the boundary and preserves the next day',async()=>{
+ const r=await afterChange([source([mt(),ev(9,1000),ev(11,1110),ev(12,1200),lr(28800,'next-day',40)])])
+ assert.deepEqual(r.local.map(v=>[v.d,v.n]),[[day,90],['2026-12-15',40]])
+})
+test('a continuation can use an older header without reading that file into the 31-day totals',async()=>{
+ const mtime=now-45*86400000
+ const anchor={...source([mt({timestamp:new Date(mtime).toISOString()}),lr(12,'not-readable',500)],'history.jsonl','archived_sessions'),mtime}
+ const segment=source([mt({timestamp:fileStamp(11)}),lr(13,'recent',80)])
+ assert.equal(sum(await afterChange([segment,anchor])),80)
+ assert.equal(sum(await afterChange([segment])),0)
+})
+test('the rebind cutoff also applies on the same day with source reporting disabled',async()=>{
+ const logs=[source([mt({creator_user_id:'replacement'}),lr(1,'before',990),lr(10,'after',100)])]
+ assert.equal(sum(await run(logs,replacement,'',cut,pin)),100)
 })

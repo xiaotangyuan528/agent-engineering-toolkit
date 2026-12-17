@@ -1,14 +1,15 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([string]$TeamLink,[switch]$MigrateLegacy,[switch]$InstallOnly,[switch]$Uninstall)
+param([string]$TeamLink,[switch]$MigrateLegacy,[switch]$InstallOnly,[switch]$Uninstall,[switch]$KeepSchedule)
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Windows.' }
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.10.1'
-$bundleSha = '726a824652ed116c4e547f33550549bb83c44885944e84965f2968292f262fec'
+$version = '0.10.2'
+$bundleSha = '80f7d1b928c531dcafa5fd0f4489647fdfa9ecae10ce47f86c632407e590415d'
+if ($KeepSchedule -and ($Uninstall -or $InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Use -KeepSchedule alone for an existing installation.' }
 if ($Uninstall -and ($InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Run -Uninstall separately.' }
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
@@ -33,7 +34,7 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
 if (!$Uninstall -and ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin')))) {
     if (!$InstallOnly) { Write-Output '团队安装将为当前 Windows 用户启用可见的每日计划任务，使用普通权限，关机时不唤醒电脑。可随时用 usage.cmd 选 3 暂停并移除任务。' }
     Write-Output '绑定成功后首次采集，以后按北京时间每天 09:00 至 16:00 错峰采一次。电脑错过时，登录或唤醒后可补跑。断网补发沿用原记录。'
-    Write-Output '本团队默认按日上报近 31 天同账号的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。发生换绑时仅从换绑时刻起补算。'
+    Write-Output '本团队默认按日上报近 31 天的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。换绑后续用上一账号的旧对话，按换绑时间暂估，切回旧账号可能多算。'
     Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
 }
 $codex = (Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -166,7 +167,7 @@ function Assert-MeterDirectory([string]$Path) {
 
 # Uninstalling the application and revoking its schedule are independent of
 # forgetting a member. Do not delete a key, pending request, queue or day marker.
-function Remove-ReporterSchedule {
+function Get-ReporterSchedule {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sid))).ToLowerInvariant()
     $name = 'Codex Team Usage - '+$hash.Substring(0,12)
@@ -187,6 +188,12 @@ function Remove-ReporterSchedule {
             throw '同名任务的用户、说明或路径与本插件不符，已停止。未移除其他计划任务。'
         }
     }
+    return $tasks
+}
+function Remove-ReporterSchedule {
+    $tasks = @(Get-ReporterSchedule)
+    $task = $tasks[0]
+    $name = $task.TaskName
     foreach ($file in 'consent.bin','consent.bin.tmp') {
         $path = Join-Path $storage $file
         if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::Delete($path) }
@@ -301,6 +308,14 @@ if ($installed.Count) {
     }
 }
 $changing = !$installed.Count -or $previousVersion -cne $version
+if ($KeepSchedule) {
+    $existingTask = Get-ReporterSchedule
+    if (!$installed.Count -or !$existingTask.Settings.Enabled -or $existingTask.Triggers.Count -ne 2 -or
+        (Test-Path -LiteralPath "$storage\paused") -or !(Test-Path -LiteralPath "$storage\consent.bin") -or
+        !(Test-Path -LiteralPath "$storage\device.bin") -or !(Test-Path -LiteralPath "$storage\cadence.bin")) {
+        throw 'A running team installation with a matching task is required. Nothing was changed.'
+    }
+}
 $sourceFolder = if ($retire) { $previousFolder } else { $storage }
 if (Test-Path -LiteralPath $sourceFolder) {
     Assert-MeterDirectory $sourceFolder
@@ -349,7 +364,7 @@ if ($changing) {
     }
     # Validate the new source and back up state before taking the old package
     # offline. The same exclusive gate covers cleanup, removal and reinstallation.
-    if ($installed.Count -or $dataGate) { Remove-ReporterSchedule }
+    if (!$KeepSchedule -and ($installed.Count -or $dataGate)) { Remove-ReporterSchedule }
     if ($installed.Count) {
         Remove-ReporterPackage
         Write-Output '原统计插件已卸载。保留原绑定、暂停设置与待传记录。'
@@ -411,7 +426,8 @@ if ($InstallOnly) {
 } elseif (!$TeamLink -and !(Test-Path -LiteralPath (Join-Path $storage 'device.bin'))) {
     Write-Output '公开安装未启用定时或提交申请。可以在 usage.cmd 选 4 开启本机统计。'
 } else {
-    & (Join-Path $cache 'report.ps1') -Mode setup
+    $activation = if ($KeepSchedule) { 'update' } else { 'setup' }
+    & (Join-Path $cache 'report.ps1') -Mode $activation
     $display = Join-Path $storage 'state.json'
     if (!(Test-Path -LiteralPath (Join-Path $storage 'consent.bin'))) {
         throw '尚未启用。请检查 Windows 计划任务权限和暂停状态。'

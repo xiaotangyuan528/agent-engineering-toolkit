@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-param([ValidateSet('run','setup','check','bind','pause','resume','status','forget','identify','hide','prepare','groups','sources','ungroup')][string]$Mode='run',[string]$TeamLink,[switch]$Scheduled)
+param([ValidateSet('run','setup','update','check','bind','pause','resume','status','forget','identify','hide','prepare','groups','sources','ungroup')][string]$Mode='run',[string]$TeamLink,[switch]$Scheduled)
 $ErrorActionPreference='Stop'
 $dir=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
 $legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
@@ -12,6 +12,7 @@ $state="$dir\state.json"
 $cadenceFile="$dir\cadence.bin"
 $permitFile="$dir\consent.bin"
 $permit=$null
+$installedNow=$false
 $cadence=$null
 $cfg=$null
 $device="$dir\device.bin"
@@ -274,7 +275,7 @@ try{
         $scope=[long]0
         if($Mode -eq 'sources'){
             if($current.sourceSince){Write-Host '已开启全来源分类。输入 HISTORY 可以进一步补传授权范围内的历史。'}
-            Write-Host '只对已核实的本账号按日汇总 OpenAI、Custom、其他及未知来源。云端选择核算口径并可重算历史。'
+            Write-Host '按日汇总 OpenAI、Custom、其他及未知来源。换绑后续用上一账号的旧对话，按换绑时间暂估，切回旧账号时可能多算。'
             Write-Host '新增内容只有分类代码、判断依据、记录条数及输入、输出、缓存数。不上报对话、代码、网址、登录凭证或原始标识。'
             Write-Host '可重算分组保留 800 天。关闭后停止发送未提交的分类，已入库的历史按保留期处理。'
             $choice=Read-Host '从现在开始请输入 YES。另同意补传最近 31 天内换绑后的可核实记录请输入 HISTORY。其他输入取消'
@@ -307,10 +308,11 @@ try{
         Disable-MeterSchedule
         if($Mode -eq 'pause'){Write-Host '已暂停，已移除本用户的统计任务。';return}
     }
-    if($Mode -in 'setup','resume'){
-        if($Mode -eq 'setup' -and (Test-Path -LiteralPath $paused)){return}
+    if($Mode -in 'setup','update','resume'){
+        if($Mode -ne 'resume' -and (Test-Path -LiteralPath $paused)){return}
         if(Test-Path -LiteralPath $legacy){throw 'Check legacy enrollment'}
-        if(!(Enable-MeterSchedule)){return}
+        if(!(Enable-MeterSchedule -ExistingOnly:($Mode -eq 'update'))){return}
+        $installedNow=$Mode -ne 'resume'
         $Mode='run'
     }
     if($Mode -in 'run','check','identify','bind'){
@@ -452,7 +454,10 @@ try{
     $summary=$cadence.summary
     if(Update-MeterWindow $cadence $nowAt){Save-Secret $cadence $cadenceFile}
     $due=Test-MeterDue $cadence $nowAt
-    $repair=!$due -and $cadence.day -ceq (Get-MeterDay $nowAt) -and $cadence.repair -and $cfg -and (Test-TeamRelay $cfg.url) -and ($cfg.sourceSince -or (Test-DefaultSourceScope $cfg))
+    # On a package change, refresh today's estimate once for a known rebind.
+    # Keep the cadence and the existing official reading, even on a retry.
+    $rebound=$installedNow -and $cadence.summary -and $cfg.boundAt -and $cfg.previousPin -cmatch '^[a-f0-9]{64}$'
+    $repair=!$due -and $cadence.day -ceq (Get-MeterDay $nowAt) -and ($cadence.repair -or $rebound) -and $cfg -and (Test-TeamRelay $cfg.url) -and ($cfg.sourceSince -or (Test-DefaultSourceScope $cfg))
     $retry=$cfg -and ([int]$prior.queue.count -gt [int]$prior.queue.held -or (Test-Path -LiteralPath $pending) -or
         @(Get-MeterStaging).Count -gt 0)
     if(!$due -and !$repair -and !$retry -and $cfg -and (!$prior -or
@@ -533,9 +538,10 @@ try{
         $env:METER_SCAN_AT=[string]$snapshot.t
         if($cfg.sourceSince){$snapshot.sourceSince=[long]$cfg.sourceSince}
         if($cfg.groupSince){$snapshot.groupSince=[long]$cfg.groupSince}
-        $env:METER_PIN=if($account.pin){$account.pin}else{$cfg.pin}
+        $env:METER_PIN=if($account.pin){$account.pin}elseif(!$cfg.previousPin){$cfg.pin}
         $env:METER_BOUND_AT=$cfg.boundAt
-        $env:METER_PREVIOUS_PIN=$cfg.previousPin
+        # A cached pin alone cannot authorize an estimate across a rebind.
+        $env:METER_PREVIOUS_PIN=if(Test-TeamRelay $cfg.url){$cfg.previousPin}else{$null}
         $sample=Read-LocalTotals
         if($sample.state -in 'ok','partial','empty' -and $env:METER_PIN -and $env:METER_PIN -ceq $sample.identity){
             if(!$cfg.pin){
@@ -605,7 +611,7 @@ try{
     Send-MeterQueue $cfg
     Finish-MeterDelivery
 }catch{
-    if($Mode -in 'setup','resume','pause','forget' -and $_.Exception.Message -notin 'Withdrawal pending. Stay paused and retry when online.','Identity removal is pending. Retry hide when online before forgetting.'){
+    if($Mode -in 'setup','update','resume','pause','forget' -and $_.Exception.Message -notin 'Withdrawal pending. Stay paused and retry when online.','Identity removal is pending. Retry hide when online before forgetting.'){
         throw '请在当前 Windows 用户下检查任务计划程序权限、任务名称和插件文件。可用 usage.cmd 重试。'
     }
     if($Mode -ne 'run'){

@@ -153,8 +153,8 @@ test('an upgrade during an outstanding request preserves the original client ver
  call('enqueue',{sample:sample()})
  const first=next()
  const code=readFileSync(new URL('../plugins/usage-reporter/outbox.mjs',import.meta.url),'utf8')
- const newer=await import('data:text/javascript;base64,'+Buffer.from(code.replace("client='0.10.1'","client='0.10.2'")).toString('base64'))
- assert.equal(newer.client,'0.10.2')
+ const newer=await import('data:text/javascript;base64,'+Buffer.from(code.replace("client='0.10.2'","client='0.10.3'")).toString('base64'))
+ assert.equal(newer.client,'0.10.3')
  const repeat=newer.offline(dir,key,{action:'next',cap}).message
  assert.deepEqual(repeat,first)
  ack(first)

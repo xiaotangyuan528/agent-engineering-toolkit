@@ -34,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) ('setup-usage-' + [guid]::NewGuid().ToString('N') + '.ps1')
 $source = 'https://raw.githubusercontent.com/xiaotangyuan528/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
 Invoke-WebRequest -Uri $source -OutFile $file -MaximumRedirection 0
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '25ADD508FC73799DB42A32C23FF85CF0A397E37B0CA74A19706DD99380E20692') {
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '6E1C50430AFE17DE9BE082E21E9973120D69468BD4446293C5197BDC5C2E0E97') {
     throw '安装脚本校验不通过，请刷新官方安装页重新核对。'
 }
 Get-Content -LiteralPath $file
@@ -66,12 +66,16 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 打开安装器返回的 `usage.cmd`。默认位置如下。使用自定义 `CODEX_HOME` 时，将 `%USERPROFILE%\.codex` 换成对应目录。
 
 ```text
-%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.1\usage.cmd
+%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.2\usage.cmd
 ```
 
 **本机模式**仅通过 Codex 自带的账户用量接口读取当前账号的官方记录，在 `%LOCALAPPDATA%\TeamCodexReporterToolkit` 保存用量摘要和采集状态。摘要列出采集日期、当日 Token、本月已有记录的合计和天数、套餐及窗口使用率。日期按北京时间选择，官方日记录沿用返回的日期。缺失项显示为暂无记录。未绑定时不扫描本机会话日志。
 
-套餐标识 `prolite` 按 Codex 的显示名归类为 Pro。换绑后仅补报换绑日及之后的官方日值。新版本从当前登录信息核实账号和工作区，按本机指纹筛选日志，不根据最近的对话猜测用量归属。
+套餐标识 `prolite` 按 Codex 的显示名归类为 Pro。换绑后仅补报换绑日及之后的官方日值。登录账号和工作区仍须与绑定匹配。
+
+**换绑后可以继续原对话。** 团队版开启来源分组且本机保留上一绑定标记时，旧对话从换绑和允许采集的较晚时刻开始计入当前成员的本机暂估。只计最近 31 天内的新增用量，不计在原账号下另开的新对话。切回原账号继续同一对话可能多算。只上报分组数字，账号标记和对话标识留在本机。官方日用量优先。
+
+已有绑定且每日任务正常运行时，使用同一份已校验的安装脚本执行 `& $file -KeepSchedule`，只更新现有任务的插件路径。若原任务缺失或已暂停则停止。换绑设备当天已采过官方数据时，升级只补传本机统计，不会重复查询官方日值。
 
 ## 每天什么时候运行
 

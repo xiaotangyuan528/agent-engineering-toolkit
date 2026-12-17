@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {existsSync,lstatSync} from 'node:fs'
 
-export const client='0.10.1'
+export const client='0.10.2'
 const capacity=16*1024*1024,limit=16384,dayMs=86400000
 const sha=s=>createHash('sha256').update(s).digest('hex')
 const valid=x=>Number.isSafeInteger(x)&&x>=0

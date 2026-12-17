@@ -71,9 +71,9 @@ try{
     function Set-SyntheticMeterTask($TaskName,$TaskPath,$Action,$Trigger,$Settings,$Principal,$ErrorAction){
         if(!$mock.existing -or $TaskName -ne $who.name -or $TaskPath -ne '\'){throw 'Wrong replacement'}
         $mock.updated++
-        $mock.existing.Settings=$Settings
+        if($Settings){$mock.existing.Settings=$Settings}
         $mock.existing.Actions=$Action
-        $mock.existing.Triggers=$Trigger
+        if($Trigger){$mock.existing.Triggers=$Trigger}
     }
     function Unregister-SyntheticMeterTask($InputObject,[switch]$Confirm,$ErrorAction){
         if($InputObject.Description -cne $who.description){throw 'Wrong object'}
@@ -97,6 +97,10 @@ try{
     Save-Secret @{key='test-key';url='fixture'} $device
     [IO.File]::AppendAllText("$cache\menu.ps1"," ")
     Assert-Result (!(Get-MeterPermit)) 'changed package cannot reuse an existing grant'
+    $oldTriggers=$mock.existing.Triggers
+    $mock.existing.Actions[0].Arguments=$mock.existing.Actions[0].Arguments.Replace("\$version\dispatch.ps1","\0.10.1\dispatch.ps1")
+    Assert-Result ((Enable-MeterSchedule -ExistingOnly) -and $mock.added -eq 1 -and $mock.updated -eq 2 -and
+        [object]::ReferenceEquals($oldTriggers,$mock.existing.Triggers) -and (Get-MeterPermit)) 'an in-place update replaces only the old action and keeps its triggers'
     $mock.existing.Description='other owner'
     $blocked=$false
     try{Disable-MeterSchedule}catch{$blocked=$true}
@@ -104,6 +108,9 @@ try{
     $mock.existing.Description=$who.description
     Disable-MeterSchedule
     Assert-Result ($mock.removed -eq 1 -and !$mock.existing) 'pause removes only this user and this reporter task'
+    $blocked=$false
+    try{Enable-MeterSchedule -ExistingOnly}catch{$blocked=$true}
+    Assert-Result ($blocked -and !$mock.existing -and $mock.added -eq 1) 'an in-place update never creates a schedule'
 }finally{
     $env:CODEX_HOME=$before
     if(Test-Path -LiteralPath $testRoot){

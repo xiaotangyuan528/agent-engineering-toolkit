@@ -31,7 +31,7 @@ async function* lines(entry){
  try{yield* createInterface({input,crlfDelay:Infinity})}
  finally{input.destroy();source.destroy()}
 }
-function files(root,thread,now,issues){
+function files(root,thread,now,issues,includeHistory=false){
  const out=new Map()
  // Same relative path: sessions wins over archived_sessions; prefer plain
  // to compressed within one directory. Response dedupe handles other copies.
@@ -44,12 +44,13 @@ function files(root,thread,now,issues){
    if(!entry.isFile()||!entry.name.match(/\.jsonl(?:\.zst)?$/))continue
    try{
     const file=path.join(entry.parentPath,entry.name),stat=fs.statSync(file)
-    if(!stat.size||stat.mtimeMs<now-31*86400000&&!entry.name.includes(thread||'!'))continue
+    const headerOnly=stat.mtimeMs<now-31*86400000&&!entry.name.includes(thread||'!')
+    if(!stat.size||headerOnly&&!includeHistory)continue
     const rel=path.relative(base,file).replace(/\.zst$/,''),compressed=file.endsWith('.zst')
     const prev=out.get(rel)
     if(prev&&(prev.folder!==folder||!prev.compressed))continue
     if(compressed&&typeof zlib.createZstdDecompress!=='function'){issues.read=true;continue}
-    out.set(rel,{file,folder,compressed,bytes:stat.size})
+    out.set(rel,{file,folder,compressed,bytes:stat.size,headerOnly})
    }catch{issues.read=true}
   }
  }
@@ -239,16 +240,22 @@ export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=
  // Only a thread created under the replacement binding can establish
  // a new pin. A resumed conversation can still have the old creator.
  if(!count(boundAt)||boundAt>now||pin&&pin===previousPin)return none('unverified')
- const pages=[],anchors=new Set()
- for(const entry of files(root,thread,now,issues)){
+ // Codex retains the original creator across rollouts, including new files
+ // after a rebind. Only a verified replacement may inherit a pre-existing
+ // conversation, never a new conversation started on the retired account.
+ const resume=!!pin&&boundAt>0&&sourceSince>0&&/^[a-f0-9]{64}$/.test(previousPin)
+ const pages=[],anchors=new Set(),continued=new Set()
+ for(const entry of files(root,thread,now,issues,resume)){
   try{
    const page=await header(entry)
+   if(resume&&page.identity===previousPin&&page.created>0&&page.created<boundAt)continued.add(page.id)
+   if(entry.headerOnly)continue
    if(page.id===thread&&page.identity){
     if(page.identity===previousPin||!pin&&boundAt&&!(page.created>=boundAt&&page.created<=now))return none('unverified')
     anchors.add(page.identity)
    }
    pages.push(page)
-  }catch{issues.read=true}
+  }catch{if(!entry.headerOnly)issues.read=true}
  }
  const anchor=anchors.values().next().value
  if(anchors.size>1||pin&&anchor&&pin!==anchor)return none('unverified')
@@ -260,8 +267,9 @@ export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=
  // required for every other category, even for a previously enrolled user.
  if(sourceSince&&(!count(sourceSince)||!allowGroups||sourceSince>groupSince))return none('unverified')
  const floor=sourceSince?Math.max(sourceSince,boundAt):0
- const add=({d,u,ms,start=ms,head,route,proof,basis})=>{
-  if(floor&&(!Number.isFinite(start)||ms<boundAt||start<boundAt))return
+ const add=({d,u,ms,start=ms,head,route,proof,basis,continuedFrom})=>{
+  const cutoff=continuedFrom||boundAt
+  if(cutoff&&(!Number.isFinite(start)||ms<cutoff||start<cutoff))return
   const grouped=allowGroups&&proof&&ms<=now&&ms>=(floor||groupSince)&&start>=(floor||groupSince)
   if(route!=='O'&&(!floor||!grouped)){issues.days.add(d);return}
   const row=totals.get(d)||{d,n:0,i:0,o:0,c:0}
@@ -278,9 +286,16 @@ export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=
  let verifiedAnchor=false,eligible=false,ambiguous=false
  for(const page of pages){
   if(!page.identity){ambiguous=true;continue}
-  if(page.identity!==identity)continue
+  const carried=page.identity===previousPin&&continued.has(page.id)
+  if(page.identity!==identity&&!carried)continue
   try{
    const data=await readPage(page,from,to,issues,floor,now)
+   // Keep the earlier records for mirror matching and cumulative baselines.
+   // Enforce the cutoff on individual requests and deferred fallbacks alike.
+   if(carried){
+    for(const item of data.records)item.continuedFrom=floor
+    for(const item of data.events)item.continuedFrom=floor
+   }
    if(data.official||floor&&(data.records.length||data.events.length)){
     eligible=true
     if(page.id===thread)verifiedAnchor=true

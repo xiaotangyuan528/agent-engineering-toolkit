@@ -100,9 +100,10 @@ function Disable-MeterSchedule {
     $task=Get-MeterTask $owner
     if($task){Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop}
 }
-function Enable-MeterSchedule {
+function Enable-MeterSchedule([switch]$ExistingOnly) {
     $owner=Get-MeterTaskOwner
     $existing=Get-MeterTask $owner
+    if($ExistingOnly -and (!$existing.Settings.Enabled -or (Test-Path -LiteralPath $paused))){throw 'No enabled schedule to update'}
     $saved=Get-MeterPermit
     if($saved -and $existing -and $existing.Settings.Enabled -and !(Test-Path -LiteralPath $paused)){
         Write-Host '当前版本已启用，无需重复安装。'
@@ -118,7 +119,17 @@ function Enable-MeterSchedule {
     if($bundle -cne (Get-MeterBundleHash) -or $scope -cne (Get-MeterConsentScope)){throw 'Installation changed'}
     $definition=New-MeterTaskDefinition $owner $seed
     $existing=Get-MeterTask $owner
-    if($existing){
+    if($ExistingOnly){
+        # Upgrade only the action. Never recreate a missing task or replace the
+        # user's triggers, settings, permissions or principal during an update.
+        $pattern='(\\usage-reporter\\)\d+\.\d+\.\d+(\\dispatch\.ps1)'
+        if(!$existing.Settings.Enabled -or $existing.Triggers.Count -ne 2 -or $existing.Actions.Count -ne 1 -or
+           $existing.Actions[0].Execute -ine $definition.Actions[0].Execute -or
+           ($existing.Actions[0].Arguments -replace $pattern,'$1*$2') -cne ($definition.Actions[0].Arguments -replace $pattern,'$1*$2')){
+            throw 'Unexpected task action'
+        }
+        $null=Set-ScheduledTask -TaskName $owner.name -TaskPath '\' -Action $definition.Actions -ErrorAction Stop
+    }elseif($existing){
         $null=Set-ScheduledTask -TaskName $owner.name -TaskPath '\' -Action $definition.Actions -Trigger $definition.Triggers -Settings $definition.Settings -Principal $definition.Principal -ErrorAction Stop
     }else{
         $null=Register-ScheduledTask -TaskName $owner.name -TaskPath '\' -InputObject $definition -ErrorAction Stop

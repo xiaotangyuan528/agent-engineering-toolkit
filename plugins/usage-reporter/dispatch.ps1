@@ -2,7 +2,7 @@
 # Invoked by the current registered Codex runtime under this user's normal policy.
 $ErrorActionPreference='Stop'
 $homeDir=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\..'))
-if((Join-Path $homeDir 'plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.1') -ine $PSScriptRoot){
+if((Join-Path $homeDir 'plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.2') -ine $PSScriptRoot){
     throw 'Unexpected installation path'
 }
 $env:CODEX_HOME=$homeDir
