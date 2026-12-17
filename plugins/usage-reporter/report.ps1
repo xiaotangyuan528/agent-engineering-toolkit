@@ -9,6 +9,9 @@ if($Mode -eq 'run' -and (Test-Path -LiteralPath $legacy)){return}
 if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Check the reporter folder.'}
 foreach($file in Get-ChildItem -LiteralPath $dir -Force -Attributes ReparsePoint){throw 'Check the reporter files.'}
 $state="$dir\state.json"
+$cadenceFile="$dir\cadence.bin"
+$cadence=$null
+$cfg=$null
 $device="$dir\device.bin"
 $join="$dir\team.bin"
 $pending="$dir\pending.json"
@@ -20,6 +23,7 @@ $script:legacyIssue=$false
 $script:retryAfter=0
 $script:queueInfo=$null
 . "$PSScriptRoot\delivery.ps1"
+. "$PSScriptRoot\cadence.ps1"
 $attemptedSession=$null
 function Write-MeterFile([string]$path,[string]$value){
     $tmp="$path.tmp"
@@ -126,8 +130,12 @@ function Post-Report($address,$token,$payload){
     if(!$res.ok -or ($address.EndsWith('/v2') -and $res.version -ne 2)){throw 'Rejected'}
     if($address.EndsWith('/enroll')){return $res.replacement -is [bool] -and $res.replacement}
 }
-function Mark-State($label,$delay,$count=0){
-    $record=@{status=$label;time=(Get-Date -Format s);next=[DateTimeOffset]::UtcNow.AddMinutes($delay).ToUnixTimeSeconds();records=$count}
+function Mark-State($label,$delay,$count=0,[switch]$Daily){
+    $record=@{status=$label;time=(Get-Date -Format s);next=(Get-MeterClock).AddMinutes($delay).ToUnixTimeSeconds();records=$count}
+    if($cadence.next){
+        $record.nextSample=[long]$cadence.next
+        if($Daily){$record.next=$record.nextSample}
+    }
     if($summary){$record.official=$summary}
     if($script:queueInfo){$record.queue=$script:queueInfo}
     if($label -in 'pending','bad-receipt','wait-relay'){$record.failures=[Math]::Min(9,([int]$prior.failures+1))}
@@ -167,6 +175,20 @@ function Get-MeterRuntime {
     }
     return $null
 }
+function Test-MeterForeignThread($binding,[string]$id){
+    if(!$id -or (!$binding.pin -and !$binding.previousPin -and !$binding.boundAt)){return $false}
+    $runtime=Get-MeterRuntime
+    if(!$runtime){return $false}
+    $env:METER_THREAD=$id
+    $env:METER_PIN=$binding.pin
+    $env:METER_BOUND_AT=$binding.boundAt
+    $env:METER_PREVIOUS_PIN=$binding.previousPin
+    try{
+        $probe=& $runtime "$PSScriptRoot\local.mjs" --thread-check 2>$null
+        if(!$LASTEXITCODE -and $probe){return [bool](($probe|ConvertFrom-Json).foreign)}
+    }catch{}
+    return $false
+}
 function Read-LocalTotals {
     $script:meterNode=Get-MeterRuntime
     if(!$script:meterNode){throw 'Local scanner unavailable'}
@@ -178,9 +200,10 @@ function Read-LocalTotals {
 }
 function Read-ApprovedUsage([switch]$IdentityOnly){
     $approvedHooks=$false
+    $readSkip=$null
     . "$PSScriptRoot\collect.ps1"
     if(!$approvedHooks){return $null}
-    if($IdentityOnly){return @{email=$email}}
+    if($IdentityOnly -or $readSkip){return @{email=$email;plan=$plan;skip=$readSkip}}
     return @{email=$email;plan=$plan;snapshot=$snapshot;officialFailed=$officialFailed}
 }
 function Mask-Account([string]$address){
@@ -218,6 +241,13 @@ if($Mode -eq 'status'){
     }
     if(Test-Path $join){'Team installation configured. Only the owner can approve your application.'}
     if(Test-Path $state){Get-Content $state}
+    if(Test-Path -LiteralPath $cadenceFile){
+        $timing=Get-SecretFile $cadenceFile
+        if($timing.next){
+            $notBefore=[DateTimeOffset]::FromUnixTimeSeconds([long]$timing.next).ToOffset([TimeSpan]::FromHours(8))
+            Write-Host "  每日错峰采集，下次最早（北京时间） $($notBefore.ToString('yyyy-MM-dd HH:mm:ss'))，等下一次有效会话。"
+        }
+    }
     "Paused: $(Test-Path $paused) | Bound: $(Test-Path $device) | Legacy pending: $(Test-Path $pending)"
     if($identityDevice -and (Test-Path -LiteralPath "$dir\outbox-v1.sqlite")){
         $status=Invoke-MeterQueue $identityDevice @{action='status'}
@@ -282,7 +312,7 @@ try{
         $current|Add-Member -NotePropertyName sourceSince -NotePropertyValue $scope -Force
         Save-Secret $current
         Mark-State 'bound' 0
-        Write-Host $(if($scope){'已开启全来源分类，下一次会话事件将尝试同步。'}elseif($since){'已开启以后采集的来源分组。'}else{'已关闭来源分组。'})
+        Write-Host $(if($scope){'已开启全来源分类，下次达到错峰采集时间后同步。'}elseif($since){'已开启以后采集的来源分组。'}else{'已关闭来源分组。'})
         return
     }
     if($Mode -eq 'pause'){[IO.File]::WriteAllText($paused,'paused');return}
@@ -290,7 +320,7 @@ try{
     if($Mode -in 'identify','hide','forget' -and (Test-Path $device)){
         $identityDevice=Get-SecretFile
         if($Mode -eq 'identify'){
-            $account=Read-ApprovedUsage
+            $account=Read-ApprovedUsage -IdentityOnly
             if(!$account){throw 'Review both hooks first.'}
             $email=$account.email
             if((Hash-Value "$($identityDevice.key)|$($email.ToLowerInvariant())") -ne $identityDevice.binding){throw 'Account changed'}
@@ -344,7 +374,7 @@ try{
                 [IO.File]::Delete($item.FullName)
             }
         }
-        foreach($path in $device,$join,$pending,$state,"$join.tmp","$device.tmp","$pending.tmp","$state.tmp"){[IO.File]::Delete($path)}
+        foreach($path in $device,$join,$pending,$state,$cadenceFile,"$cadenceFile.tmp","$join.tmp","$device.tmp","$pending.tmp","$state.tmp"){[IO.File]::Delete($path)}
         [IO.File]::WriteAllText($paused,'paused')
         return
     }
@@ -354,14 +384,14 @@ try{
         if((Test-Path $device) -or (Test-Path $legacy) -or (Test-MeterBacklog)){throw 'Already bound. Keep the existing enrollment.'}
         $url=(Read-Host '团队提供的 HTTPS 中转地址 (workers.dev)').Trim().TrimEnd('/')
         if($url -notmatch '^https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$'){throw 'Invalid workers.dev URL'}
-        $account=Read-ApprovedUsage
+        $account=Read-ApprovedUsage -IdentityOnly
         if(!$account){throw 'Review SessionStart and Stop first.'}
         $email=$account.email
         $plan=$account.plan
         if(Test-TeamRelay $url){
             Write-Host '该团队默认按日补算近 31 天内能核实归属的 OpenAI、Custom、其他和未知来源。输入、输出、缓存、条数和分类依据供云端重算。可在 usage.cmd 选 9 关闭。'
         }
-        Write-Host "请核对当前账号 $email ($plan) 和团队地址 $url 。同意后，将在会话事件上报最多 90 条官方日用量、最近 31 天本机同账号日计数、套餐、窗口使用率、采集状态与时间。包含接入前历史。不会上传完整邮箱或会话内容。"
+        Write-Host "请核对当前账号 $email ($plan) 和团队地址 $url 。同意后，将每日错峰采集并在有效会话中上报最多 90 条官方日用量、最近 31 天本机同账号日计数、套餐、窗口使用率、采集状态与时间。包含接入前历史。不会上传完整邮箱或会话内容。"
         if((Read-Host '确认同意请输入 YES，其他输入取消') -cne 'YES'){return}
         $code=Secret-Text (Read-Host '请粘贴个人一次性绑定码（输入隐藏）' -AsSecureString)
         if($code -cnotmatch '^[0-9a-f]{32}$'){throw 'Invalid code'}
@@ -388,52 +418,89 @@ try{
     }
     if((Test-Path $paused) -or (Test-Path $legacy)){return}
     $prior=if(Test-Path -LiteralPath $state){Get-Content -LiteralPath $state -Raw|ConvertFrom-Json}
-    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $nowAt=Get-MeterClock
+    $now=$nowAt.ToUnixTimeSeconds()
     $cooling=$prior.next -gt $now
-    # Re-scan once on an in-place upgrade, without overriding retry or pause.
-    if($cooling -and $prior.status -in 'sent','partial','empty','unverified','local-error' -and
-        (Test-Path -LiteralPath $device) -and (Test-DefaultSourceScope (Get-SecretFile))){$cooling=$false}
-    # The first eligible chat can start just after a resumed, retired chat.
-    # Recheck once for a different session when enrollment has no verified pin.
-    # Never accelerate a successful upload, an offline retry or a team request.
-    if($cooling -and ($prior.status -ne 'unverified' -or !(Test-Path -LiteralPath $device) -or
-        (Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $join))){return}
+    if($cooling -and $prior.status -notin 'sent','partial','empty','unverified','local-error','local-only','official-error','unavailable','delivered'){return}
+    if((Test-Path $join) -and !(Test-Path $device)){
+        $stage='team-retry'
+        if(!(Update-TeamEnrollment)){return}
+    }
+    $stage='check-local-state'
+    $cfg=if(Test-Path -LiteralPath $device){Get-SecretFile}
+    if($cfg.team -and !(Test-TeamRelay $cfg.url)){throw 'Unrecognized reporting service.'}
+    $cadence=Read-MeterCadence $prior $cfg
+    $summary=$cadence.summary
+    if(Update-MeterWindow $cadence $nowAt){Save-Secret $cadence $cadenceFile}
+    $due=Test-MeterDue $cadence $nowAt
+    $repair=!$due -and $cadence.day -ceq (Get-MeterDay $nowAt) -and $cadence.repair -and $cfg -and (Test-TeamRelay $cfg.url) -and ($cfg.sourceSince -or (Test-DefaultSourceScope $cfg))
+    $retry=$cfg -and ([int]$prior.queue.count -gt [int]$prior.queue.held -or (Test-Path -LiteralPath $pending) -or
+        @(Get-MeterStaging).Count -gt 0)
+    if(!$due -and !$repair -and !$retry -and $cfg -and (!$prior -or
+       $prior.status -in 'pending','checking','queue-full','bad-receipt','wait-relay','queue-error','binding-rejected','bound') -and
+       (Test-Path -LiteralPath "$dir\outbox-v1.sqlite")){
+        # After a crash the display cache may be absent. Inspect the local
+        # queue first so an empty database never causes an extra account RPC.
+        $q=Invoke-MeterQueue $cfg @{action='status'}
+        $retry=[int]$q.stats.count -gt [int]$q.stats.held
+        if(!$retry -and $cadence.day){Finish-MeterDelivery;return}
+    }
+    if(!$due -and !$repair -and !$retry){
+        if(!$cadence.day -and $prior.nextSample -ne $cadence.next){Mark-State 'scheduled' 0 0 -Daily}
+        elseif($prior -and $prior.nextSample -ne $cadence.next){
+            $prior|Add-Member -NotePropertyName nextSample -NotePropertyValue $cadence.next -Force
+            Save-Json $state $prior
+        }
+        return
+    }
     $thread=$env:CODEX_THREAD_ID
     if(!$thread -and [Console]::IsInputRedirected){
         try{$thread=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id}catch{}
     }
-    if($cooling){
-        if(!$thread){return}
-        $previous=Get-SecretFile
-        if($previous.pin -or !$previous.boundAt){return}
-        $probe=Hash-Value "$($previous.key)|session|$thread"
-        if($prior.probe -ceq $probe){return}
-    }
+    if($cfg -and $thread){$attemptedSession=Hash-Value "$($cfg.key)|session|$thread"}
+    if($cooling -and $prior.status -eq 'unverified' -and !$retry -and
+       (!$attemptedSession -or $prior.probe -ceq $attemptedSession)){return}
+
     $stage='read-failed'
     Mark-State 'checking' 5
-    if((Test-Path $join) -and !(Test-Path $device)){
-        $stage='team-retry'
-        if(!(Update-TeamEnrollment)){return}
-        $stage='read-failed'
-    }
-    $account=Read-ApprovedUsage
+    if($due -or $repair){Wait-MeterStagger}
+    if(Test-Path -LiteralPath $paused){return}
+    $account=Read-ApprovedUsage -IdentityOnly:(!$due)
     if(!$account){Mark-State 'waiting-for-hooks' 0;return}
-    $snapshot=$account.snapshot
-    $officialFailed=$account.officialFailed
     $email=$account.email
-    if(!(Test-Path $device)){
-        $summary=Get-OfficialSummary $snapshot
-        if($officialFailed){Mark-State 'official-error' 60}else{Mark-State 'local-only' 360 $snapshot.days.Count}
-        return
-    }
-    $stage='binding-failed'
-    $cfg=Get-SecretFile
-    if($cfg.team -and !(Test-TeamRelay $cfg.url)){throw 'Unrecognized reporting service.'}
-    if((Hash-Value "$($cfg.key)|$($email.ToLowerInvariant())") -ne $cfg.binding){
+    if($cfg -and (Hash-Value "$($cfg.key)|$($email.ToLowerInvariant())") -cne $cfg.binding){
         Mark-State 'account-changed' 60
         if($cfg.identify){try{Send-Identity $cfg changed}catch{}}
         return
     }
+    if($account.skip){
+        if($account.skip -eq 'unverified'){Mark-State 'unverified' 60}
+        return
+    }
+    if(!$due -and !$repair){
+        # A delivery retry verifies login and hook approval, but never reads
+        # account usage, checks the rate window, or scans the local logs.
+        Import-MeterSnapshots $cfg
+        $queue=Invoke-MeterQueue $cfg @{action='status'}
+        if($queue.stats.count -gt $queue.stats.held){Send-MeterQueue $cfg}
+        Finish-MeterDelivery
+        return
+    }
+    if($repair){
+        if(Test-MeterForeignThread $cfg $thread){Mark-State 'unverified' 60;return}
+        $snapshot=@{days=@();p=$null;t=(Get-MeterClock).ToUnixTimeMilliseconds();plan=$account.plan;localOnly=$true}
+        $officialFailed=$false
+    }else{
+        $snapshot=$account.snapshot
+        $officialFailed=$account.officialFailed
+        $summary=Get-OfficialSummary $snapshot
+    }
+    if(!$cfg){
+        Set-MeterOutcome $(if($officialFailed){'official-error'}else{'local-only'}) $summary $snapshot.days.Count
+        Mark-State $cadence.outcome 0 $snapshot.days.Count -Daily
+        return
+    }
+    $stage='binding-failed'
     if(Test-DefaultSourceScope $cfg){
         $start=Get-SourceWindow ([long]$snapshot.t) ([long]$cfg.boundAt)
         if($start -gt $snapshot.t){throw 'Check the device clock before enabling sources'}
@@ -441,7 +508,6 @@ try{
         $cfg|Add-Member -NotePropertyName sourceSince -NotePropertyValue $start -Force
         Save-Secret $cfg
     }
-    $summary=Get-OfficialSummary $snapshot
     if($cfg.clearPending){
         try{Send-Identity $cfg off;$cfg.clearPending=$false;Save-Secret $cfg}catch{}
     }elseif($cfg.identify){
@@ -449,7 +515,7 @@ try{
     }
     $snapshot.local=@()
     $snapshot.coverage='local-error'
-    $snapshot.officialRead=[bool](!$officialFailed)
+    $snapshot.officialRead=[bool](!$officialFailed -and !$repair)
     try{
         $env:METER_THREAD=$thread
         $env:METER_GROUP_SINCE=[string]$cfg.groupSince
@@ -496,7 +562,7 @@ try{
             # Tag visible rows with their read time, without generating false
             # missing observations for dates belonging to the previous account.
             $snapshot.officialRead=$false
-            if(!$officialFailed){$snapshot.coveredFrom=$startDay}
+            if(!$officialFailed -and !$repair){$snapshot.coveredFrom=$startDay}
             foreach($row in $snapshot.days){
                 if(!$row.at){
                     if($row -is [Collections.IDictionary]){$row['at']=$snapshot.t}
@@ -505,12 +571,19 @@ try{
             }
         }
     }
+    if($repair -and !$snapshot.local.Count){
+        Mark-State $snapshot.coverage 60 $cadence.count
+        return
+    }
+    $outcome=if($officialFailed){$snapshot.state}elseif($snapshot.coverage -eq 'ok'){'sent'}else{$snapshot.coverage}
+    $sampleCount=if($repair){$cadence.count}else{$snapshot.days.Count}
     $stage='queue-error'
     try{
         if(@(Get-MeterStaging).Count -ge 20){
             Import-MeterSnapshots $cfg
         }
         Save-MeterSnapshot $cfg $snapshot
+        Set-MeterOutcome $outcome $summary $sampleCount
         Import-MeterSnapshots $cfg
     }catch{
         if($script:stage -ne 'queue-full'){throw}
@@ -521,12 +594,7 @@ try{
         return
     }
     Send-MeterQueue $cfg
-    if($script:legacyIssue -or $script:queueInfo.held){Mark-State 'queue-review' 60 $snapshot.days.Count;return}
-    if($script:queueInfo.count){Mark-State 'pending' 2 $snapshot.days.Count;return}
-    if($officialFailed){Mark-State $snapshot.state 60 $snapshot.days.Count}
-    elseif($snapshot.coverage -eq 'ok'){Mark-State 'sent' 360 $snapshot.days.Count}
-    elseif($snapshot.coverage -eq 'partial'){Mark-State 'partial' 360 $snapshot.days.Count}
-    else{Mark-State $snapshot.coverage 60 $snapshot.days.Count}
+    Finish-MeterDelivery
 }catch{
     if($Mode -ne 'run'){
         if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Review SessionStart and Stop first.','Review both hooks first.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}

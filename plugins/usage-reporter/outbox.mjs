@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {existsSync,lstatSync} from 'node:fs'
 
-export const client='0.9.0'
+export const client='0.9.1'
 const capacity=16*1024*1024,limit=16384,dayMs=86400000
 const sha=s=>createHash('sha256').update(s).digest('hex')
 const valid=x=>Number.isSafeInteger(x)&&x>=0
@@ -45,6 +45,10 @@ export function clean(s,{cutover=0,consent=0,scope=0,legacy=false}={}){
  const state=s.state??'unverified',coverage=s.coverage??(state==='ok'?'ok':'unverified')
  check(fieldList.includes(state)&&qualities.includes(coverage))
  const out={t:s.t,plan,p,state,coverage}
+ if(s.localOnly!==undefined){
+  check(s.localOnly===true&&!legacy&&p===null&&!s.days?.length&&!s.officialRead&&!s.coveredFrom&&s.sourceSince)
+  out.localOnly=true
+ }
  const groupSince=!legacy&&consent&&consent<=s.t&&s.groupSince===consent?consent:0
  const sourceSince=groupSince&&scope&&s.sourceSince===scope?scope:0
  if(sourceSince)check(sourceSince>=cutover&&sourceSince<=groupSince)
@@ -114,6 +118,7 @@ function redact(s,consent,scope){
 const mark=(kind,{at,...row},s)=>fingerprint([kind==='local'?(s.legacy||at!=null?'unknown':s.coverage):'',row])
 function emptyPart(s){
  const p={t:s.t,plan:s.plan,p:s.p,state:s.state,coverage:s.coverage,days:[],local:[]}
+ if(s.localOnly)p.localOnly=true
  if(s.groupSince)p.groupSince=s.groupSince
  if(s.sourceSince)p.sourceSince=s.sourceSince
  if(s.legacy)p.legacy=true
@@ -253,7 +258,7 @@ function operate(db,op,secret){
    const row=get('SELECT * FROM pending WHERE held IS NULL ORDER BY rowid LIMIT 1')
    if(!row)return {empty:true,stats:status()}
    const s=redact(open(row.id,row.body),consent,scope)
-   check(!legacy||!s.groupSince,'wait-relay')
+   check(!legacy||!s.groupSince&&!s.localOnly,'wait-relay')
    check(s.t<=now+300000,'clock-conflict')
    const max=legacy?20000:Math.min(limit,cap.limit)
    flight={id:row.id,v3:!legacy,max,parts:legacy?[s]:chunks(s,meta.baseline,max)}
@@ -263,6 +268,7 @@ function operate(db,op,secret){
   }
   const head=flight.parts[0]
   check(!head.sourceSince||cap.sources===2,'wait-relay')
+  check(!head.localOnly||cap.localOnly===true,'wait-relay')
   check(head.t>=now-90*dayMs,'expired')
   if(!flight.sealed){flight.sealed=sealed(meta,flight);put('flight',flight)}
   return {message:wire(flight.sealed,cap,legacy),stats:status()}

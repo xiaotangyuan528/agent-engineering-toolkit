@@ -92,7 +92,7 @@ def reporter_check():
         require(hook.get("type") == "command" and hook.get("async") is True, "expected async command")
         require("PLUGIN_ROOT" in hook["command"] and "run.cmd" in hook["command"], "unexpected hook entry")
     paths = sorted(file.relative_to(REPORTER).as_posix() for file in REPORTER.rglob("*") if file.is_file())
-    expected = [".codex-plugin/plugin.json", "collect.ps1", "delivery.ps1", "hooks/hooks.json", "local.mjs",
+    expected = [".codex-plugin/plugin.json", "cadence.ps1", "collect.ps1", "delivery.ps1", "hooks/hooks.json", "local.mjs",
                 "menu.ps1", "outbox.mjs", "report.ps1", "run.cmd", "usage.cmd"]
     require(paths == expected, "unexpected member package contents")
     digest = "\n".join(f"{name} {hashlib.sha256((REPORTER / name).read_bytes()).hexdigest()}" for name in paths)

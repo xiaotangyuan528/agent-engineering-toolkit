@@ -8,7 +8,8 @@ $labels=@{
     'team-rejected'='申请未通过，已停止申请'; 'team-expired'='申请已过期，已停止申请'
     'team-revoked'='设备已停用'; 'team-cancelled'='已撤回申请'; 'team-invalid'='链接已关闭或设备已移除'
     'partial'='仅上报可核实的部分本机用量，另有记录未纳入'; 'empty'='已检查，暂未读到可用的本机日记录'
-    'local-only'='仅在本机统计'; 'sent'='团队已接收'; 'bound'='已绑定，等待下次会话上报'
+    'scheduled'='等待当天的错峰采集时间'
+    'delivered'='待传记录已送达';'local-only'='仅在本机统计'; 'sent'='团队已接收'; 'bound'='已绑定，等待下次会话上报'
     'checking'='正在更新'; 'waiting-for-hooks'='请在 Codex 设置中审核两项 Hook'
     'account-changed'='账号已变化，暂停上报'; 'read-failed'='暂时无法读取用量，请检查登录状态'
     'official-error'='官方记录暂不可用'; 'binding-failed'='请核对设备绑定'
@@ -41,6 +42,10 @@ while($true){
         Write-Host "  $($labels[$info.status])    $($info.time)"
         if($info.status -eq 'unverified'){Write-Host '  请使用工作账号新建对话，旧对话可能属于其他账号。'}
         if($info.status -eq 'local-error'){Write-Host '  请检查 Codex 桌面运行环境和会话目录是否可读。'}
+        if($info.nextSample){
+            $next=[DateTimeOffset]::FromUnixTimeSeconds([long]$info.nextSample).ToOffset([TimeSpan]::FromHours(8))
+            Write-Host "  每日错峰采集 · 下次最早 $($next.ToString('yyyy-MM-dd HH:mm:ss'))（北京时间），等有效会话触发。"
+        }
         if($info.queue.count){
             $q=$info.queue
             $color=switch($q.pressure){'high'{'Red'} 'warning'{'Yellow'} default{'Gray'}}

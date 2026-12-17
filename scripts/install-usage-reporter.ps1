@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.9.0'
-$bundleSha = 'a424a457c6d03df2b53f88e3c4cc29341334c16e32de2cf267061d2f45098aeb'
+$version = '0.9.1'
+$bundleSha = '60ea25f9f616c570065ee927ed02b32bf5309c019a03d73c8b6cc0c00707cab9'
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
@@ -30,6 +30,7 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
     }
 }
 if ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin'))) {
+    Write-Output '每台设备按北京时间每日错峰采集一次，09:00 至 16:00 之间分配时间，到点后等有效会话。断网补发沿用原记录。'
     Write-Output '本团队默认按日上报近 31 天同账号的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。发生换绑时仅从换绑时刻起补算。'
     Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
 }
@@ -48,7 +49,7 @@ function Read-CodexPluginData([string[]]$Arguments) {
 }
 
 function Test-ReporterBundle([string]$Root) {
-    $expected = @('.codex-plugin/plugin.json','collect.ps1','delivery.ps1','hooks/hooks.json','local.mjs','menu.ps1','outbox.mjs','report.ps1','run.cmd','usage.cmd')
+    $expected = @('.codex-plugin/plugin.json','cadence.ps1','collect.ps1','delivery.ps1','hooks/hooks.json','local.mjs','menu.ps1','outbox.mjs','report.ps1','run.cmd','usage.cmd')
     $folder = Get-Item -LiteralPath $Root -Force
     if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid plugin root.' }
     $entries = @(Get-ChildItem -Force -LiteralPath $Root -Recurse)
@@ -108,7 +109,7 @@ function Write-UpgradeStep([string]$Step) {
 function Save-MeterRecovery([string]$Source,[string]$OldVersion) {
     # All writers, including the legacy hook, share the caller's gate.
     $items = @(Get-ChildItem -LiteralPath $Source -File -Force | Where-Object {
-        $_.Name -cmatch '^(?:device\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|(?:staging|sources)-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
+        $_.Name -cmatch '^(?:device\.bin|cadence\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|(?:staging|sources)-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
     })
     $queue = Join-Path $Source 'outbox-v1.sqlite'
     $hasDb = Test-Path -LiteralPath $queue -PathType Leaf
@@ -217,7 +218,7 @@ if ($retire) {
 # Do not wait for unrelated remote marketplace catalogs to answer.
 $catalog = Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0','0.7.1','0.8.0')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0','0.7.1','0.8.0','0.9.0')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
 $changing = !$installed.Count -or $installed[0].version -cne $version

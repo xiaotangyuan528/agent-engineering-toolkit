@@ -53,7 +53,7 @@ function Invoke-CodexRead($number, $method, $parameters) {
 try {
     $started = $process.Start()
     $process.BeginErrorReadLine()
-    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.9.0'};capabilities=@{experimentalApi=$true}}
+    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.9.1'};capabilities=@{experimentalApi=$true}}
     $process.StandardInput.WriteLine('{"method":"initialized"}')
     # Each hook runs independently. Wait for both decisions before accessing usage.
     $listed = Invoke-CodexRead 6 'hooks/list' @{}
@@ -70,6 +70,8 @@ try {
     $email = $account.account.email
     if (!$email) {throw 'Unsupported account'}
     if ($IdentityOnly) { return }
+    $readSkip=Start-MeterDailyRead $email
+    if ($readSkip) { return }
     $officialFailed=$false
     try {
         $usage = Invoke-CodexRead 3 'account/usage/read' @{}
@@ -77,6 +79,8 @@ try {
     } catch { $days=@();$officialFailed=$true }
     $pct=$null
     try {
+        # A call crossing local midnight must not start a second day's quota read.
+        if ((Get-MeterDay (Get-MeterClock)) -ne $cadence.day) { throw 'Day changed' }
         $number=(Invoke-CodexRead 4 'account/rateLimits/read' @{}).rateLimits.primary.usedPercent
         if(($number -is [int] -or $number -is [long]) -and $number -ge 0 -and $number -le 100){$pct=$number}
     } catch {}

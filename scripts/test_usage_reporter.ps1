@@ -13,11 +13,25 @@ try{
     $plugin=Join-Path $workspace 'plugins\usage-reporter'
     Copy-Item -LiteralPath "$plugin\report.ps1" -Destination $homeDir
     Copy-Item -LiteralPath "$plugin\delivery.ps1" -Destination $homeDir
+    $clockSource=Get-Content -Raw -LiteralPath "$plugin\cadence.ps1"
+    $clockSource=$clockSource.Replace('return [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8))','return $mock.clock')
+    $clockSource.Replace('Start-Sleep -Milliseconds ([Security.Cryptography.RandomNumberGenerator]::GetInt32(15001))','$mock.delays++') | Set-Content -LiteralPath "$homeDir\cadence.ps1"
     # Freeze only this fixture's clock, so the exercise survives the 90-day TTL.
     (Get-Content -Raw -LiteralPath "$plugin\outbox.mjs").Replace('const now=Date.now()','const now=1796256005000')|Set-Content "$homeDir\outbox.mjs"
     $app="$homeDir\report.ps1"
     'console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-01",n:30,i:25,c:15,o:5}]}))'|Set-Content "$homeDir\local.mjs"
     $data="$homeDir\TeamCodexReporterToolkit"
+    # Separate independent fixture days. Retry tests keep both records intact.
+    function Reset-TestSample {
+        [IO.File]::Delete("$data\state.json")
+        [IO.File]::Delete("$data\cadence.bin")
+    }
+    function Invoke-DueRetry {
+        $prior=Get-Content -LiteralPath "$data\state.json" -Raw | ConvertFrom-Json
+        $prior.next=0
+        $prior | ConvertTo-Json -Depth 12 -Compress | Set-Content -LiteralPath "$data\state.json"
+        & $app run
+    }
     $previous=Join-Path $homeDir 'TeamCodexReporter'
     [void][IO.Directory]::CreateDirectory($previous)
     $oldDevice=Join-Path $previous 'device.bin'
@@ -49,8 +63,13 @@ $listed=@{data=@(@{hooks=$probeHooks})}
     $sampleCollector+=@'
 $email=$testMail
 $plan='plus'
-if($IdentityOnly){return}
+if($IdentityOnly){$mock.identity++;return}
+'@
+    # Use the production reservation step rather than simulating the decision.
+    $sampleCollector+=[Environment]::NewLine+$collector.Substring($collector.IndexOf('    $readSkip=Start-MeterDailyRead'),$collector.IndexOf('    $officialFailed=$false')-$collector.IndexOf('    $readSkip=Start-MeterDailyRead'))
+    $sampleCollector+=@'
 $mock.reads++
+if($mock.interrupted){throw 'Stop after claiming the daily read'}
 $officialFailed=$false
 $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens})}
 '@
@@ -62,7 +81,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     )
     $testMail='demo@example.invalid'
     $testDay='2026-12-01'
-    $mock=@{fail=$false;calls=0;reads=0;consent=$false;messages=@()}
+    $mock=@{clock=[DateTimeOffset]::Parse('2026-12-03T18:00:00+08:00');fail=$false;calls=0;reads=0;identity=0;delays=0;consent=$false;messages=@()}
     function Read-Host($Prompt,[switch]$AsSecureString){
         if($AsSecureString){return ConvertTo-SecureString ('1'*32) -AsPlainText -Force}
         if($Prompt.Contains('HISTORY') -and $mock.history){return 'HISTORY'}
@@ -98,7 +117,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $savedDay=$testDay
     $testDay=$current.official.date
     $sampleTokens=0
-    [IO.File]::Delete("$data\state.json")
+    Reset-TestSample
     & $app
     $current=Get-Content -Raw -LiteralPath "$data\state.json"|ConvertFrom-Json
     Assert-True ($null -ne $current.official.today -and $current.official.today -eq 0 -and $current.official.monthKnown -eq 0) 'explicit zero'
@@ -109,15 +128,16 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock.consent=$true
     & $app bind
     Assert-True ($mock.calls -eq 1 -and (Test-Path "$data\device.bin")) 'enroll + DPAPI'
+    Reset-TestSample
     $mock.fail=$true
-    & $app
+    & $app run
     $offline=Get-Content -Raw -LiteralPath "$data\state.json"|ConvertFrom-Json
     Assert-True ((Test-Path "$data\outbox-v1.sqlite") -and $offline.queue.count -eq 1 -and $offline.status -eq 'pending' -and $mock.calls -eq 2) 'encrypted offline buffer'
     $mock.fail=$false
     $buffer=@{t=1796255999000;days=@(@{d='2026-11-30';n=10});plan='plus';state='unverified';coverage='unverified';local=@()}
     $buffer|ConvertTo-Json -Depth 5 -Compress|Set-Content "$data\pending.json"
     $testDay='2026-12-02'
-    [IO.File]::Delete("$data\state.json")
+    Reset-TestSample
     & $app
     $total=$mock.calls
     Assert-True ($total -eq 5 -and ($mock.messages[-3]|ConvertFrom-Json).days[0].d -eq '2026-12-01' -and !(Test-Path "$data\pending.json")) 'unacknowledged and migrated snapshots replay separately'
@@ -127,7 +147,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True (($mock.messages -join '') -notmatch 'demo@|binding|email|prompt|path') 'no identifier or content in request'
     & $app
     Assert-True ($mock.calls -eq $total) 'throttle'
-    [IO.File]::Delete("$data\state.json")
+    Reset-TestSample
     & $app pause
     & $app
     Assert-True ($mock.calls -eq $total) 'pause'
@@ -142,7 +162,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         $fixture=$originalScanner.Replace('state:"ok"','state:"'+$quality+'"')
         if(!$expectedCount){$fixture=$fixture -replace 'local:\[.*?\]','local:[]'}
         Set-Content "$homeDir\local.mjs" $fixture
-        [IO.File]::Delete("$data\state.json")
+        Reset-TestSample
         & $app
         $sent=$mock.messages[-1]|ConvertFrom-Json
         Assert-True ($sent.coverage -eq $quality -and $sent.local.Count -eq $expectedCount -and $sent.state -ne 'ok' -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq $quality) "distinguish $quality"
@@ -155,14 +175,14 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     [IO.File]::WriteAllText("$data\device.bin",((ConvertTo-SecureString $serialized -AsPlainText -Force)|ConvertFrom-SecureString))
     $queued=@{t=1796255999000;plan='plus';days=@(@{d='2026-12-01';n=456});local=@(@{d='2026-12-01';n=88;i=80;o=8;c=2})}
     $queued|ConvertTo-Json -Depth 6|Set-Content "$data\pending.json"
-    [IO.File]::Delete("$data\state.json")
+    Reset-TestSample
     & $app
     $sent=$mock.messages[-1]|ConvertFrom-Json
     Assert-True ($sent.days.Count -eq 1 -and $sent.days[0].d -eq '2026-12-02' -and $sent.days[0].at -eq $sent.t -and !$sent.officialRead) 'only post-change official readings with real timestamps'
     Assert-True ($sent.local.Count -eq 0 -and $sent.coverage -eq 'empty' -and $sent.state -eq 'unverified') 'pre-change observations never overwrite local totals'
     Assert-True ($mock.messages[-1] -notmatch 'boundAt|previousPin|key|binding|email') 'account change settings stay on device'
     Set-Content "$homeDir\local.mjs" $originalScanner.Replace('2026-12-01','2026-12-02')
-    [IO.File]::Delete("$data\state.json")
+    Reset-TestSample
     & $app
     $sent=$mock.messages[-1]|ConvertFrom-Json
     Assert-True ($sent.local.Count -eq 1 -and $sent.local[0].n -eq 30) 'cutover date included in local totals'
@@ -171,14 +191,15 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $enrollment.PSObject.Properties.Remove('pin')
     [IO.File]::WriteAllText("$data\device.bin",((ConvertTo-SecureString ($enrollment|ConvertTo-Json -Compress) -AsPlainText -Force)|ConvertFrom-SecureString))
     $env:CODEX_THREAD_ID='old-session'
-    Set-Content "$homeDir\local.mjs" 'console.log(JSON.stringify({state:"unverified",local:[]}))'
-    [IO.File]::Delete("$data\state.json")
+    $beforeMismatch=$mock.reads
+    Set-Content "$homeDir\local.mjs" 'console.log(JSON.stringify({foreign:true,state:"unverified",local:[]}))'
+    Reset-TestSample
     & $app
     $calls=$mock.calls
     $pendingState=Get-Content "$data\state.json" -Raw|ConvertFrom-Json
-    Assert-True ($pendingState.status -eq 'unverified' -and $pendingState.next -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -and $pendingState.probe -cmatch '^[a-f0-9]{64}$') 'remember a private probe after an unverified session'
+    Assert-True ($pendingState.status -eq 'unverified' -and $pendingState.next -gt $mock.clock.ToUnixTimeSeconds() -and $pendingState.probe -cmatch '^[a-f0-9]{64}$') 'remember a private probe after an unverified session'
     & $app
-    Assert-True ($calls -eq $mock.calls) 'same unverified chat remains throttled'
+    Assert-True ($calls -eq $mock.calls -and $mock.reads -eq $beforeMismatch) 'same unverified chat remains throttled without spending the daily read'
     $env:CODEX_THREAD_ID='new-session'
     & $app pause
     & $app
@@ -195,7 +216,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $env:CODEX_THREAD_ID=$savedThread
     & $app identify
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).mask -eq 'de***@example.invalid') 'opt-in masking'
-    [IO.File]::Delete("$data\state.json")
+    Reset-TestSample
     $testMail='other@example.invalid'
     & $app
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).state -eq 'changed' -and ($mock.messages -join '') -notmatch 'other@|demo@') 'alert without disclosing new account'
@@ -234,14 +255,14 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         }
         Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 200
         if($Uri -eq "$mockRelay/v3/capabilities"){
-            return @{ok=$true;version=3;seq=0;hash=$null;epoch='a'*32;parser=1;sources=2;limit=16384;gzip=$false}
+            return @{ok=$true;version=3;seq=0;hash=$null;epoch='a'*32;parser=1;sources=2;localOnly=$true;limit=16384;gzip=$false}
         }
         if($Uri -ne "$mockRelay/v3" -or (Get-TestDigest $Body) -cne $Headers['X-Meter-Digest']){throw 'Unexpected destination'}
         $mock.outbound+=@(@{proof=$Headers.Authorization;raw=$Body;obj=($Body|ConvertFrom-Json)})
         return @{ok=$true;version=3;epoch='a'*32;seq=1;hash=$Headers['X-Meter-Digest'];committed=$true}
     }
     function Invoke-TestEvent {
-        [IO.File]::Delete("$data\state.json")
+        Reset-TestSample
         & $app run
     }
     function Get-Label { (Get-Content -Raw -LiteralPath "$data\state.json"|ConvertFrom-Json).status }
@@ -353,7 +374,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
                 Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 401
                 return @{ok=$false}
             }
-            return @{ok=$true;version=3;seq=$server.seq;hash=$server.hash;epoch=$server.epoch;parser=1;sources=2;limit=16384;gzip=$false}
+            return @{ok=$true;version=3;seq=$server.seq;hash=$server.hash;epoch=$server.epoch;parser=1;sources=2;localOnly=$true;limit=16384;gzip=$false}
         }
         if($Uri -ne "$mockRelay/v3" -or (Get-TestDigest $Body) -cne $Headers['X-Meter-Digest']){throw 'Bad body digest or destination'}
         $v=$Body|ConvertFrom-Json
@@ -367,17 +388,19 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     }
     Invoke-TestEvent
     $qstate=Get-Content "$data\state.json" -Raw|ConvertFrom-Json
-    Assert-True ($mock.v3.pilot -and $qstate.queue.count -eq 1 -and $qstate.status -eq 'pending' -and $qstate.next -ge [DateTimeOffset]::UtcNow.AddMinutes(58).ToUnixTimeSeconds()) '429 respects Retry-After and retains staged batch'
+    Assert-True ($mock.v3.pilot -and $qstate.queue.count -eq 1 -and $qstate.status -eq 'pending' -and $qstate.next -ge $mock.clock.AddMinutes(58).ToUnixTimeSeconds()) '429 respects Retry-After and retains staged batch'
+    $readsBeforeRetry=$mock.reads
     $mock.v3.simulation='bad'
-    Invoke-TestEvent
+    Invoke-DueRetry
     Assert-True ((Get-Label) -eq 'bad-receipt' -and $mock.v3.seq -eq 1 -and $mock.v3.data.Count -eq 1) 'generic success cannot clear v3 queue'
     $mock.v3.simulation='lost'
-    Invoke-TestEvent
+    Invoke-DueRetry
     $captured=$mock.v3.data[0]|ConvertFrom-Json
     Assert-True ($mock.v3.data[1] -ceq $mock.v3.data[0] -and $captured.local[0].b[0][0] -ceq 'C' -and $captured.groupSince -eq 1796255998000 -and $captured.parser -eq 1) 'retry carries exactly the consented evidence and identical bytes'
     Assert-True (($mock.v3.data -join '') -notmatch 'email|proof|demo@|https|session|pin|binding' -and (Get-Label) -eq 'pending') 'no raw identifiers or body credentials after dropped ACK'
     $mock.v3.simulation='ok'
-    Invoke-TestEvent
+    Invoke-DueRetry
+    Assert-True ($mock.reads -eq $readsBeforeRetry) 'backoff, receipt repair and lost ACK never query usage a second time'
     Assert-True ((Get-Label) -eq 'sent' -and $mock.v3.data.Count -eq 2 -and $mock.v3.seq -eq 2) 'committed lost receipt recovered on next event'
     $mock.v3.simulation='deny'
     $sampleTokens=117
@@ -424,7 +447,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app run
     Assert-True ($mock.v3.checks -eq $before) 'paused upgrade stays paused'
     & $app resume
-    & $app run
+    Invoke-TestEvent
     $converted=Read-SampleDevice
     Assert-True ($converted.sourceSince -eq $oldSample.boundAt -and $converted.key -ceq $oldSample.key -and $converted.binding -ceq $oldSample.binding) 'default all-source migration preserves identity and exact account switch time'
     $sent=$mock.v3.data[-1]|ConvertFrom-Json
@@ -432,14 +455,81 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $before=$mock.v3.checks
     & $app run
     Assert-True ($before -eq $mock.v3.checks) 'normal cooldown resumes after the first automatic refresh'
+    function Read-TestDay {
+        $encrypted=Get-Content -LiteralPath "$data\cadence.bin" -Raw|ConvertTo-SecureString
+        return [Net.NetworkCredential]::new('',$encrypted).Password|ConvertFrom-Json
+    }
+    # A completed day's gate survives repeated hooks, a restart, a lost
+    # display cache and a member pause. The actual schedule is encrypted.
+    $current=Read-TestDay
+    $reads=$mock.reads
+    $identityBefore=$mock.identity
+    $delayBefore=$mock.delays
+    $mock.clock=[DateTimeOffset]::Parse('2026-12-03T23:59:59+08:00')
+    [IO.File]::Delete("$data\state.json")
+    & $app run
+    & $app pause
+    & $app resume
+    & $app run
+    Assert-True ($reads -eq $mock.reads -and $delayBefore -eq $mock.delays -and $identityBefore -eq $mock.identity) 'reboot, duplicate Stop, lost display cache and resume do not repeat a daily read'
+    $slot=[DateTimeOffset]::FromUnixTimeSeconds($current.next).ToOffset([TimeSpan]::FromHours(8))
+    Assert-True ($slot.Day -eq 4 -and $slot.Hour -ge 9 -and $slot.Hour -lt 16) 'next daily slot is a Beijing daytime second'
+    $mock.clock=$slot.AddSeconds(-1)
+    & $app run
+    Assert-True ($mock.reads -eq $reads -and (Read-TestDay).next -eq $current.next) 'same device gets the same time across restarts and skips the second before it'
+    $mock.clock=$slot
+    & $app run
+    & $app run
+    Assert-True ($mock.reads -eq $reads+1 -and $mock.delays -eq $delayBefore+1) 'one new read and one async jitter at the scheduled second'
+    $reads=$mock.reads
+    $mock.clock=[DateTimeOffset]::Parse('2026-12-07T08:00:00+08:00')
+    & $app run
+    $monday=Read-TestDay
+    $at=[DateTimeOffset]::FromUnixTimeSeconds($monday.next).ToOffset([TimeSpan]::FromHours(8))
+    Assert-True ($mock.reads -eq $reads -and $at.Day -eq 7 -and $at.Hour -ge 9 -and $at.Hour -lt 16 -and $monday.waiting) 'inactive weekend gets a fresh Monday slot, never one request per missed day'
+    $mock.clock=$mock.clock.AddDays(1)
+    & $app run
+    & $app run
+    Assert-True ($mock.reads -eq $reads+1 -and !(Read-TestDay).waiting) 'an active morning-only user catches up once on their next active day'
+    $mock.clock=$mock.clock.AddDays(1).AddHours(10)
+    $mock.interrupted=$true
+    $reads=$mock.reads
+    & $app run
+    $mock.interrupted=$false
+    Assert-True ((Get-Label) -eq 'read-failed' -and $mock.reads -eq $reads+1) 'claim daily read before a simulated crash'
+    Invoke-DueRetry
+    Assert-True ($reads+1 -eq $mock.reads) 'a failed official attempt cannot trigger a second same-day query'
+    $mock.clock=$mock.clock.AddDays(-1)
+    Invoke-DueRetry
+    Assert-True ((Get-Label) -eq 'clock-conflict' -and $reads+1 -eq $mock.reads) 'clock rollback cannot defeat the daily gate'
+    Reset-TestSample
+    $mock.clock=[DateTimeOffset]::Parse('2026-12-03T08:00:00+08:00')
+    $reads=$mock.reads
+    & $app run
+    & $app run
+    Assert-True ((Get-Label) -eq 'scheduled' -and !$((Read-TestDay).day) -and $mock.reads -eq $reads) 'even first installs are spread across the workday'
+    # Simulate 0.9.0 having read official usage but the chat was ineligible.
+    Reset-TestSample
+    $env:CODEX_THREAD_ID='verified-return'
+    $mock.clock=$mock.clock.AddSeconds(2)
+    @{official=@{date='2026-12-03';plan='plus';windowUsedPct=23};status='unverified';records=1;next=$mock.clock.AddMinutes(55).ToUnixTimeSeconds()}|ConvertTo-Json -Depth 5|Set-Content "$data\state.json"
+    Set-Content -LiteralPath "$homeDir\local.mjs" -Value ($scanner.Replace('n:30,i:25','n:31,i:26').Replace(',25,5,15',',26,5,15'))
+    $before=$mock.v3.data.Count
+    & $app run
+    $afterRepair=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1 -and $afterRepair.localOnly -and $afterRepair.local[0].n -eq 31 -and !$afterRepair.checked -and !$afterRepair.days.Count -and $null -eq $afterRepair.p) '0.9.0 same-day repair attaches local evidence without a second usage or rate read'
+    & $app run
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1 -and !(Read-TestDay).repair -and (Read-TestDay).summary.windowUsedPct -eq 23) 'same-day repair is idempotent and preserves the previous official summary'
+    Assert-True (($mock.v3.data -join '') -notmatch 'seed|cadence|nextSample|waiting|probe|verified-return') 'never transmit scheduling data or the thread probe'
+    $env:CODEX_THREAD_ID=$savedThread
     $busy=[IO.File]::Open("$data\gate",'Open','ReadWrite','None')
     try{
         $before=$mock.v3.checks
-        Invoke-TestEvent
+        & $app run
         Assert-True ($mock.v3.checks -eq $before) 'a concurrent hook exits silently'
     }finally{$busy.Dispose()}
     & $app forget
-    Assert-True (!(Test-Path "$data\outbox-v1.sqlite")) 'explicit forget clears only this isolated queue'
+    Assert-True (!(Test-Path "$data\outbox-v1.sqlite") -and !(Test-Path "$data\cadence.bin")) 'explicit forget clears the isolated queue and schedule'
 }finally{
     $env:CODEX_THREAD_ID=$savedThread
     $env:LOCALAPPDATA=$original
@@ -448,7 +538,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         if($actual -ceq $homeDir -and (Split-Path $actual -Parent) -eq $tempRoot -and (Split-Path $actual -Leaf) -match '^reporter-tests-[0-9a-f]{32}$' -and
            !((Get-Item -Force -LiteralPath $actual).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
            !(Get-ChildItem -LiteralPath $actual -Force -Recurse -Attributes ReparsePoint)){
-            foreach($file in 'report.ps1','delivery.ps1','outbox.mjs','collect.ps1','local.mjs','TeamCodexReporterToolkit\gate','TeamCodexReporterToolkit\paused'){
+            foreach($file in 'report.ps1','cadence.ps1','delivery.ps1','outbox.mjs','collect.ps1','local.mjs','TeamCodexReporterToolkit\gate','TeamCodexReporterToolkit\paused'){
                 [IO.File]::Delete((Join-Path $actual $file))
             }
             if((Test-Path -LiteralPath $data) -and !(Get-ChildItem -Force -LiteralPath $data)){[IO.Directory]::Delete($data,$false)}

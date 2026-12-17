@@ -1,4 +1,4 @@
-import {scan} from '../plugins/usage-reporter/local.mjs'
+import {scan,foreignThread} from '../plugins/usage-reporter/local.mjs'
 import {mkdtempSync,mkdirSync,utimesSync,writeFileSync,unlinkSync,rmdirSync} from 'node:fs'
 import {zstdCompressSync} from 'node:zlib'
 import {sep,resolve,join} from 'node:path'
@@ -225,4 +225,21 @@ test('response IDs reused by unrelated providers cannot erase legitimate usage',
  const r=await run([file,source(file.rows,'copy.jsonl')],pin,th,0,'',now,Date.parse(fileStamp()))
  assert.equal(sum(r),180)
  assert.deepEqual(r.local[0].b.map(g=>g[1]),['O','C'])
+})
+
+test('a resumed foreign account or earlier thread does not spend the daily read',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'meter-first-'))
+ const dir=join(root,'sessions'),path=join(dir,'rollout-'+th+'.jsonl.zst')
+ mkdirSync(dir)
+ try{
+  writeFileSync(path,zstdCompressSync(Buffer.from([mt(),lr(1,'event',100)].map(r=>JSON.stringify(r)).join('\n'))))
+  utimesSync(path,now/1000,now/1000)
+  const pin=(await scan(root,th,'',now)).identity
+  assert.ok(pin)
+  assert.equal(await foreignThread(root,th,pin,0,'',now),false)
+  assert.equal(await foreignThread(root,th,'another',0,'',now),true)
+  assert.equal(await foreignThread(root,th,'',0,pin,now),true)
+  assert.equal(await foreignThread(root,th,'',now-120000,'',now),true)
+  assert.equal(await foreignThread(root,'other',pin,0,'',now),false)
+ }finally{unlinkSync(path);rmdirSync(dir);rmdirSync(root)}
 })

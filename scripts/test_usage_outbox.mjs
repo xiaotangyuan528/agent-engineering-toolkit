@@ -153,8 +153,8 @@ test('an upgrade during an outstanding request preserves the original client ver
  call('enqueue',{sample:sample()})
  const first=next()
  const code=readFileSync(new URL('../plugins/usage-reporter/outbox.mjs',import.meta.url),'utf8')
- const newer=await import('data:text/javascript;base64,'+Buffer.from(code.replace("client='0.9.0'","client='0.9.1'")).toString('base64'))
- assert.equal(newer.client,'0.9.1')
+ const newer=await import('data:text/javascript;base64,'+Buffer.from(code.replace("client='0.9.1'","client='0.9.2'")).toString('base64'))
+ assert.equal(newer.client,'0.9.2')
  const repeat=newer.offline(dir,key,{action:'next',cap}).message
  assert.deepEqual(repeat,first)
  ack(first)
@@ -278,4 +278,32 @@ test('31 dense days split at date boundaries, replay correctly and compress only
   ack(m)
  }
  assert.equal(seen.size,31);assert.ok(packets>=3&&compressed>=1)
+})
+
+test('same-day repair never carries an official reading or falls back to an incompatible receiver',t=>{
+ const {call,next,ack,state}=setup(t)
+ const consent=now,scope=now-2*86400000
+ const fix={plan:'plus',p:null,t:now,coverage:'partial',state:'unverified',days:[],
+  groupSince:consent,sourceSince:scope,localOnly:true,
+  local:[{d:day(1),n:11,i:10,o:1,c:3,b:[['C','C','H','R',1,10,1,3]]}]}
+ const op={consent,scope}
+ for(const bad of [{p:0},{days:[{d:day(1),n:9}]},{officialRead:true},{coveredFrom:day(1)}]){
+  assert.throws(()=>clean({...fix,...bad},op),{reason:'invalid-queue'})
+ }
+ call('enqueue',{...op,sample:fix})
+ assert.throws(()=>next({...op,cap:{version:2}}),{reason:'wait-relay'})
+ state.sources=2
+ assert.throws(()=>next(op),{reason:'wait-relay'})
+ state.localOnly=true
+ const p=next(op),obj=JSON.parse(raw(p))
+ assert.equal(obj.localOnly,true)
+ assert.equal(obj.checked,undefined)
+ assert.equal(obj.p,null)
+ assert.equal(obj.local[0].n,11)
+ const revoked=next()
+ const stripped=JSON.parse(raw(revoked))
+ assert.equal(stripped.localOnly,true)
+ assert.equal(stripped.local.length,0)
+ assert.equal(stripped.sourceSince,undefined)
+ assert.equal(ack(revoked).stats.count,0)
 })

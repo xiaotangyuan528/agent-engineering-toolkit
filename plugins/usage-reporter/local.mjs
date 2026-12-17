@@ -232,6 +232,21 @@ function reconcile(page,seen,mirrors,fallback,add,issues){
  for(const e of events)if(!e.matched&&!fallback.has(e.key))fallback.set(e.key,e)
 }
 
+// Keep a resumed chat from using today's query when the rollout explicitly
+// belongs to another account. A missing header is not proof of a mismatch.
+export async function foreignThread(root,thread,pin,boundAt,previousPin,now=Date.now()){
+ if(!thread||!pin&&!boundAt&&!previousPin)return false
+ for(const entry of files(root,thread,now,{read:false})){
+  if(!path.basename(entry.file).includes(thread))continue
+  try{
+   const h=await header(entry)
+   if(h.id!==thread||!h.identity)continue
+   if(h.identity===previousPin||pin&&h.identity!==pin||!pin&&boundAt&&!(h.created>=boundAt&&h.created<=now))return true
+  }catch{} // The ordinary scanner records unreadable headers and coverage.
+ }
+ return false
+}
+
 export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin='',groupSince=0,sourceSince=0){
  const from=day(now-30*86400000),to=day(now)
  const issues={read:false,days:new Set()}
@@ -304,6 +319,9 @@ export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  try{
   const root=process.env.CODEX_HOME||path.join(os.homedir(),'.codex')
-  console.log(JSON.stringify(await scan(root,process.env.METER_THREAD,process.env.METER_PIN,Number(process.env.METER_SCAN_AT)||Date.now(),Number(process.env.METER_BOUND_AT||0),process.env.METER_PREVIOUS_PIN,Number(process.env.METER_GROUP_SINCE||0),Number(process.env.METER_SOURCE_SINCE||0))))
+  if(process.argv[2]==='--thread-check'){
+   const foreign=await foreignThread(root,process.env.METER_THREAD,process.env.METER_PIN,Number(process.env.METER_BOUND_AT||0),process.env.METER_PREVIOUS_PIN)
+   console.log(JSON.stringify({foreign}))
+  }else console.log(JSON.stringify(await scan(root,process.env.METER_THREAD,process.env.METER_PIN,Number(process.env.METER_SCAN_AT)||Date.now(),Number(process.env.METER_BOUND_AT||0),process.env.METER_PREVIOUS_PIN,Number(process.env.METER_GROUP_SINCE||0),Number(process.env.METER_SOURCE_SINCE||0))))
  }catch{console.log(JSON.stringify({state:'local-error',local:[]}))}
 }
