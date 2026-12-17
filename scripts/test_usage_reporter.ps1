@@ -12,7 +12,7 @@ try{
     $plugin=Join-Path $workspace 'plugins\usage-reporter'
     Copy-Item -LiteralPath "$plugin\report.ps1" -Destination $homeDir
     $app="$homeDir\report.ps1"
-    'console.log(JSON.stringify({state:"ok",identity:"test",local:[]}))'|Set-Content "$homeDir\local.mjs"
+    'console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-01",n:30,i:25,c:15,o:5}]}))'|Set-Content "$homeDir\local.mjs"
     $data="$homeDir\TeamCodexReporterToolkit"
     $collector=Get-Content -Raw -LiteralPath "$plugin\collect.ps1"
     $guard=$collector.Substring($collector.IndexOf('    $hooks = '),$collector.IndexOf('    $account = ')-$collector.IndexOf('    $hooks = '))
@@ -81,10 +81,16 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app
     Assert-True ((Test-Path "$data\pending.json") -and $mock.calls -eq 2) 'offline buffer'
     $mock.fail=$false
+    $buffer=Get-Content "$data\pending.json" -Raw|ConvertFrom-Json
+    $buffer.t-=1000
+    $buffer.days+=@([pscustomobject]@{d='2026-01-01';n=10;at=1})
+    $buffer|ConvertTo-Json -Depth 5 -Compress|Set-Content "$data\pending.json"
     $testDay='2026-12-02'
     [IO.File]::Delete("$data\state.json")
     & $app
     Assert-True ($mock.calls -eq 3 -and ($mock.messages[-1]|ConvertFrom-Json).days.Count -eq 2 -and !(Test-Path "$data\pending.json")) 'merge and retry'
+    $merged=$mock.messages[-1]|ConvertFrom-Json
+    Assert-True ($merged.days[0].at -eq $buffer.t -and !$merged.days[1].at -and $merged.officialRead -and $merged.coverage -eq 'ok') 'retain offline timestamp and drop expired samples'
     Assert-True (($mock.messages -join '') -notmatch 'demo@|binding|email|prompt|path') 'no identifier or content in request'
     & $app
     Assert-True ($mock.calls -eq 3) 'throttle'
@@ -97,6 +103,18 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app
     Assert-True ($mock.calls -eq 3 -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq 'account-changed') 'account switch'
     $testMail='demo@example.invalid'
+    $originalScanner=Get-Content "$homeDir\local.mjs" -Raw
+    foreach($quality in 'partial','empty','unverified','local-error'){
+        $expectedCount=if($quality -eq 'partial'){1}else{0}
+        $fixture=$originalScanner.Replace('state:"ok"','state:"'+$quality+'"')
+        if(!$expectedCount){$fixture=$fixture -replace 'local:\[.*?\]','local:[]'}
+        Set-Content "$homeDir\local.mjs" $fixture
+        [IO.File]::Delete("$data\state.json")
+        & $app
+        $sent=$mock.messages[-1]|ConvertFrom-Json
+        Assert-True ($sent.coverage -eq $quality -and $sent.local.Count -eq $expectedCount -and $sent.state -ne 'ok' -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq $quality) "distinguish $quality"
+    }
+    Set-Content "$homeDir\local.mjs" $originalScanner
     & $app identify
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).mask -eq 'de***@example.invalid') 'opt-in masking'
     [IO.File]::Delete("$data\state.json")

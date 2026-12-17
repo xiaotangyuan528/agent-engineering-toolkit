@@ -20,7 +20,7 @@
 
 ## 供 Codex 执行的本机安装步骤
 
-收到专用团队链接时请遵循该链接的说明，先说明收集范围和目的地，且仅在本人选择团队安装时使用链接。请勿自行推测或替换团队地址。仅在当前用户明确提出安装请求时操作。若只需要查看说明，请勿执行。目标插件是 `usage-reporter@agent-engineering-toolkit`，版本 `0.5.1`。使用当前 Windows 用户和正常的安装权限，不修改任何 Hook 信任记录，不替用户确认绑定，不执行采集脚本。
+收到专用团队链接时请遵循该链接的说明，先说明收集范围和目的地，且仅在本人选择团队安装时使用链接。请勿自行推测或替换团队地址。仅在当前用户明确提出安装请求时操作。若只需要查看说明，请勿执行。目标插件是 `usage-reporter@agent-engineering-toolkit`，版本 `0.6.0`。使用当前 Windows 用户和正常的安装权限，不修改任何 Hook 信任记录，不替用户确认绑定，不执行采集脚本。
 
 1. 在 PowerShell 7 检查系统和 Codex 桌面客户端。检查是否已有旧版 `usage-reporter@team-meter`。如有，请保留原插件和绑定，避免重复安装。无需检查或复制任何凭据。
 2. 从本仓库下载[安装脚本](scripts/install-usage-reporter.ps1)，核对 SHA-256 和代码。脚本使用官方 Codex CLI 注册市场、校验包并单独安装统计插件。它不会重置其他插件或改写现有设备绑定。可在 PowerShell 7 运行下列命令。
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) ('setup-usage-' + [guid]::NewGuid().ToString('N') + '.ps1')
 $source = 'https://raw.githubusercontent.com/xiaotangyuan528/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
 Invoke-WebRequest -Uri $source -OutFile $file -MaximumRedirection 0
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '47C35D0FA591BBDD77B15695993E66DF33E487457A9132F67DF372086AA9C1BB') {
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '9A7BC4BBC5460597DAE3A78A28AFAACEBD30B60BDE27BE015C92269373343D47') {
     throw '安装脚本校验不通过，请刷新官方安装页重新核对。'
 }
 Get-Content -LiteralPath $file
@@ -55,16 +55,24 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 打开安装器返回的 `usage.cmd`。默认位置如下。使用自定义 `CODEX_HOME` 时，将 `%USERPROFILE%\.codex` 换成对应目录。
 
 ```text
-%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.5.1\usage.cmd
+%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.6.0\usage.cmd
 ```
 
 **本机模式**仅通过 Codex 自带的账户用量接口读取当前账号的官方记录，在 `%LOCALAPPDATA%\TeamCodexReporterToolkit` 保存用量摘要和采集状态。摘要列出采集日期、当日 Token、本月已有记录的合计和天数、套餐及窗口使用率。日期按北京时间选择，官方日记录沿用返回的日期。缺失项显示为暂无记录。未绑定时不扫描本机会话日志。
 
 两项 Hook 都启用并经本人审核后，在会话启动或恢复、回答结束时异步检查。成功统计后通常 6 小时内跳过。待审时仅在后续会话事件查询结果，最短间隔 15 秒。没有会话时不定时唤醒。可随时在本机菜单暂停或恢复。
 
+## 团队统计的覆盖范围
+
+已绑定设备会读取当前用户的活动和归档会话，支持普通 JSONL 和 Zstandard 压缩文件。会话需要具备可验证的用户、工作区和服务来源。按响应标识去重，计入尚未被其他记录覆盖的压缩响应。旧版日志按可验证增量计算。输入已含缓存，输出已含推理子项。
+
+- “部分覆盖”表示本次有会话、事件或文件无法可靠计入。看板仍可显示已核实的自动暂估。
+- “本机暂无记录”表示读到了符合条件的会话，当前没有可用日值。没有足够证据确认来源时显示“归属待核实”。
+- 按接口日期保留官方值，缺失时使用可用暂估。采样时间只能说明客户端何时看到了记录。断网重传会保留首次读取该条数据的时间。旧版中转可能只显示“归属待核实”。
+
 ## 可选的团队看板
 
-使用团队链接时，安装器会校验目标站点、插件文件和版本，把申请配置加密保存在当前用户的 Windows 配置中。安装器不读取账号。首次自动申请以触发时登录的 Codex 邮箱为准，请确认使用了正确的账号。待审申请有效期为 7 天，管理员处理后不再在审批列表中展示邮箱。邮箱由客户端申报，系统未验证收件权。已安装的 0.4.0 版可以从官方 Git 市场升级。此前停用的插件和旧版已绑定设备不会被替换。
+使用团队链接时，安装器会校验目标站点、插件文件和版本，把申请配置加密保存在当前用户的 Windows 配置中。安装器不读取账号。首次自动申请以触发时登录的 Codex 邮箱为准，请确认使用了正确的账号。待审申请有效期为 7 天，管理员处理后不再在审批列表中展示邮箱。邮箱由客户端申报，系统未验证收件权。0.4.0、0.5.0 和 0.5.1 可以通过同一市场升级。原绑定、暂停状态和待传队列会保留。已绑定设备再次使用团队链接时只升级插件，不会重复申请或改绑。已停用的插件需本人先确认是否启用。
 
 **团队显示名和邮箱**　启用自动命名的团队会在审批时默认采用工作邮箱前缀作为显示名。获准查看对应用量的人能在看板和报表中看到显示名。如需使用代号，请在审批前告知管理员。审批后清除申请中的完整邮箱。通过后保留接入时的脱敏邮箱，供超级管理员和成员管理员核对，直至换绑或撤销设备。结合显示名和域名可能推知完整邮箱。具体范围以安装前的团队链接说明为准。
 

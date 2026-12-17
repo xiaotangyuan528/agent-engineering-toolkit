@@ -7,6 +7,7 @@ $labels=@{
     'team-paused'='管理员暂停了该成员'; 'team-conflict'='申请重复或队列已满，请联系管理员'
     'team-rejected'='申请未通过，已停止申请'; 'team-expired'='申请已过期，已停止申请'
     'team-revoked'='设备已停用'; 'team-cancelled'='已撤回申请'; 'team-invalid'='链接已关闭或设备已移除'
+    'partial'='仅上报可核实的部分本机用量，另有记录未纳入'; 'empty'='已检查，暂未读到可用的本机日记录'
     'local-only'='仅在本机统计'; 'sent'='团队已接收'; 'bound'='已绑定，等待下次会话上报'
     'checking'='正在更新'; 'waiting-for-hooks'='请在 Codex 设置中审核两项 Hook'
     'account-changed'='账号已变化，暂停上报'; 'read-failed'='暂时无法读取用量，请检查登录状态'

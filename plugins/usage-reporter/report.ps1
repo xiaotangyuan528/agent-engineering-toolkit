@@ -264,36 +264,54 @@ try{
         try{Send-Identity $cfg match (Mask-Account $email)}catch{Write-Verbose 'Identity sync pending'}
     }
     $snapshot.local=@()
-    $snapshot.state='local-error'
+    $snapshot.coverage='local-error'
+    $snapshot.officialRead=[bool](!$officialFailed)
     try{
         $env:METER_THREAD=$env:CODEX_THREAD_ID
-        if(!$env:METER_THREAD -and !$cfg.pin -and [Console]::IsInputRedirected){
-            $env:METER_THREAD=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id
+        if(!$env:METER_THREAD -and [Console]::IsInputRedirected){
+            try{$env:METER_THREAD=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id}catch{}
         }
         $env:METER_PIN=$cfg.pin
         $nodePath=Join-Path (Split-Path (Split-Path $PSHOME)) 'node\bin\node.exe'
-        if(!(Test-Path $nodePath)){ $nodePath=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source }
+        if(!(Test-Path -LiteralPath $nodePath)){ $nodePath=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source }
         $sample= & $nodePath "$PSScriptRoot\local.mjs" | ConvertFrom-Json
-        if($sample.state -eq 'ok' -and $sample.identity){
+        if($sample.state -in 'ok','partial','empty' -and $sample.identity -and (!$cfg.pin -or $cfg.pin -ceq $sample.identity)){
             if(!$cfg.pin){
-                $cfg|Add-Member -NotePropertyName pin -NotePropertyValue $sample.identity
+                $cfg|Add-Member -NotePropertyName pin -NotePropertyValue $sample.identity -Force
                 Save-Secret $cfg
             }
             $snapshot.local=@($sample.local)
-            $snapshot.state='ok'
-        }elseif($sample.state -eq 'unverified'){$snapshot.state='unverified'}
-    }catch{$snapshot.state='local-error'}
+            $snapshot.coverage=if(!$snapshot.local.Count){'empty'}else{$sample.state}
+        }elseif($sample.state -eq 'unverified'){$snapshot.coverage='unverified'}
+    }catch{$snapshot.coverage='local-error'}
+    # The v2 state remains understood by older relays. New relays also read coverage.
+    $snapshot.state=switch($snapshot.coverage){
+        'ok' {'ok'}
+        'local-error' {'local-error'}
+        default {'unverified'}
+    }
     if($officialFailed){$snapshot.state=if($snapshot.local.Count){'official-error'}else{'unavailable'}}
     if(Test-Path $pending){
         $old=Get-Content $pending -Raw|ConvertFrom-Json
-        if($old.local){$snapshot.local=@(@($old.local)+@($snapshot.local)|Group-Object d|Sort-Object Name|Select-Object -Last 31|ForEach-Object {$_.Group[-1]})}
-        $snapshot.days=@(@($old.days)+@($snapshot.days)|Group-Object d|Sort-Object Name|Select-Object -Last 90|ForEach-Object {$_.Group[-1]})
+        # Keep the original observation time of any offline-only rows.
+        foreach($row in @($old.days)+@($old.local)){
+            if($null -ne $row -and !$row.at){$row|Add-Member -NotePropertyName at -NotePropertyValue $old.t -Force}
+        }
+        # A very old offline queue or a corrected PC clock must not block later uploads.
+        $validTime={ $_ -and $_.at -gt 0 -and $_.at -le $snapshot.t -and $_.at -ge ($snapshot.t-7776000000L) }
+        $priorLocal=@($old.local | Where-Object $validTime)
+        $priorDays=@($old.days | Where-Object $validTime)
+        if($priorLocal.Count){$snapshot.local=@($priorLocal+@($snapshot.local)|Group-Object d|Sort-Object Name|Select-Object -Last 31|ForEach-Object {$_.Group[-1]})}
+        $snapshot.days=@($priorDays+@($snapshot.days)|Group-Object d|Sort-Object Name|Select-Object -Last 90|ForEach-Object {$_.Group[-1]})
     }
     Save-Json $pending $snapshot
     $stage='pending'
     Post-Report "$($cfg.url)/v2" $cfg.key (Get-Content $pending -Raw)
     [IO.File]::Delete($pending)
-    if($snapshot.state -eq 'ok'){Mark-State 'sent' 360 $snapshot.days.Count}else{Mark-State $snapshot.state 60 $snapshot.days.Count}
+    if($officialFailed){Mark-State $snapshot.state 60 $snapshot.days.Count}
+    elseif($snapshot.coverage -eq 'ok'){Mark-State 'sent' 360 $snapshot.days.Count}
+    elseif($snapshot.coverage -eq 'partial'){Mark-State 'partial' 360 $snapshot.days.Count}
+    else{Mark-State $snapshot.coverage 60 $snapshot.days.Count}
 }catch{
     if($Mode -ne 'run'){
         if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Review SessionStart and Stop first.','Review both hooks first.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}

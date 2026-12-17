@@ -1,5 +1,12 @@
 # Changelog
 
+## Usage Reporter 0.6.0
+
+- Read Zstandard archives, reconcile per-response records with token counters, and exclude inherited requests in child threads.
+- Preserve the original observation time on offline retries. Distinguish incomplete coverage, empty results and unverified ownership.
+- Support upgrades from 0.4.0, 0.5.0 and 0.5.1 while retaining enrollment, queued data and pause state. Check both hooks after an upgrade.
+- Run the scanner regression suite on Windows, macOS and Linux. The desktop plugin remains Windows-only.
+
 ## Usage Reporter 0.5.1
 
 - Select one Node.js executable on Windows systems with multiple runtimes when the bundled runtime is unavailable.

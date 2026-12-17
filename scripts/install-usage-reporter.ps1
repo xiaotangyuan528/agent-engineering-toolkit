@@ -7,18 +7,23 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.5.1'
-$bundleSha = '8ca10e96285ce105ea45871e17f32bce2ae796e92183fb055482303d68b1a275'
+$version = '0.6.0'
+$bundleSha = '9ec108a39a0760cdb0725a59edccabd411715b7ad750305eb6d80f192614f7b5'
+$bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
     $origin = ([uri]$TeamLink).GetLeftPart('Authority')
     $pin = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($origin))).ToLowerInvariant()
     if ($pin -cne 'bab5c075a6c488509327b1c337af52b822ebb09f3324700a3da1d28e6ed9b14c') { throw 'Unrecognized team site.' }
-    Write-Output "已选择团队安装。本人审核 SessionStart 和 Stop 后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
-    Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。'
     $storage = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
-    if ((Test-Path -LiteralPath (Join-Path $storage 'device.bin')) -or (Test-Path -LiteralPath (Join-Path $storage 'pending.json'))) {
-        throw 'An existing device or upload was found. Keep the current enrollment.'
+    $bound = Test-Path -LiteralPath (Join-Path $storage 'device.bin')
+    if ($bound) {
+        Write-Output '已检测到团队绑定。仅校验和升级插件，保留原设备、待传统计和暂停状态，不申请新团队。'
+    } elseif (Test-Path -LiteralPath (Join-Path $storage 'pending.json')) {
+        throw 'An upload without a corresponding device was found. Review local settings before joining.'
+    } else {
+        Write-Output "已选择团队安装。本人审核 SessionStart 和 Stop 后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
+        Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。'
     }
 }
 $codex = (Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -60,7 +65,7 @@ if (@($catalog.installed | Where-Object { $_.name -eq 'usage-reporter' -and $_.p
     throw 'Legacy reporter detected. Keep the existing enrollment. Do not run two reporters.'
 }
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
 if (!$installed.Count -or $installed[0].version -cne $version) {
@@ -71,8 +76,17 @@ if (!$installed.Count -or $installed[0].version -cne $version) {
         if ($result.marketplaceName -cne $market) { throw 'Unexpected marketplace name.' }
         $catalog = Read-CodexPluginData -Arguments @('list','--available','--marketplace',$market)
     }
-    $found = @($catalog.available | Where-Object { $_.pluginId -ceq $plugin })
-    if (!$found.Count -or $found[0].version -cne $version) {
+    # Codex lists a previously installed version only under "installed".
+    # Its source.path still points to the marketplace files for an upgrade.
+    $found = @(@($catalog.installed) + @($catalog.available) | Where-Object { $_.pluginId -ceq $plugin })
+    $sourceVersion = $null
+    if ($found.Count -eq 1 -and $found[0].source.path) {
+        $manifest = Join-Path $found[0].source.path '.codex-plugin\plugin.json'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            $sourceVersion = (Get-Content -LiteralPath $manifest -Raw -Encoding utf8 | ConvertFrom-Json).version
+        }
+    }
+    if ($sourceVersion -cne $version) {
         $previous = @(@($catalog.installed) + @($catalog.available) |
             Where-Object { $_.marketplaceName -ceq $market } | Select-Object -First 1)
         $origin = $previous[0].marketplaceSource
@@ -96,7 +110,7 @@ if ($ready.Count -ne 1) { throw 'Codex has not enabled the expected plugin.' }
 $cache = Join-Path $homeDir "plugins\cache\$market\usage-reporter\$version"
 Test-ReporterBundle $cache
 Write-Output "Installed and verified $plugin $version"
-if ($TeamLink) {
+if ($TeamLink -and !$bound) {
     & (Join-Path $cache 'report.ps1') -Mode prepare -TeamLink $TeamLink
     Write-Output '团队接入已配置。安装器未读取账号或发送申请。本人审核两项 Hook 后，在下次会话事件自动申请。'
     if (Test-Path -LiteralPath (Join-Path $storage 'paused')) { Write-Output '先前已暂停。本人在 usage.cmd 中选择恢复后才会申请。' }
