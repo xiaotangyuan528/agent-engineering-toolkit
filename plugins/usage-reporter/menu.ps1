@@ -58,13 +58,13 @@ while($true){
     }else{Write-Host '  请审核 SessionStart 和 Stop，然后新开一次 Codex 会话。'}
     if(Test-Path -LiteralPath (Join-Path $folder 'paused')){Write-Host '  当前已暂停' -ForegroundColor Yellow}
     if(Test-Path -LiteralPath (Join-Path $folder 'device.bin')){
-        Write-Host '  已绑定团队'
+        Write-Host '  已绑定团队 · 团队默认上报每日来源分组，选 1 可核对状态，选 9 可关闭'
     }elseif(Test-Path -LiteralPath (Join-Path $folder 'team.bin')){
-        Write-Host '  已选团队安装。审核两项 Hook 后提交登录邮箱，审批通过前不上传用量。'
+        Write-Host '  已选团队安装。审核两项 Hook 后提交登录邮箱，审批通过前不上传用量。默认补算全来源，选 9 可提前关闭。'
     }else{Write-Host '  未绑定，仅保存在本机。'}
     Write-Host '  1 刷新状态    2 手动绑定（旧方式）    3 暂停    4 恢复'
     Write-Host '  5 开启脱敏识别    6 关闭识别    7 撤回申请或清除本机绑定和缓存'
-    Write-Host '  8 开启每日来源分组（可选）    9 关闭来源分组    0 退出'
+    Write-Host '  8 重新开启全来源或补传    9 关闭来源分组    0 退出'
     $choice=Read-Host '选择操作'
     if($choice -eq '0'){break}
     try{
@@ -75,7 +75,7 @@ while($true){
             '4' {& $report resume}
             '5' {& $report identify}
             '6' {& $report hide}
-            '8' {& $report groups}
+            '8' {& $report sources}
             '9' {& $report ungroup}
             '7' {
                 if((Read-Host '待审申请将撤回，未上传的记录也会永久删除，清除后将暂停统计，已批准的设备授权和云端历史保留。确认请输入 REMOVE') -ceq 'REMOVE'){

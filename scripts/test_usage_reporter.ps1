@@ -65,6 +65,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock=@{fail=$false;calls=0;reads=0;consent=$false;messages=@()}
     function Read-Host($Prompt,[switch]$AsSecureString){
         if($AsSecureString){return ConvertTo-SecureString ('1'*32) -AsPlainText -Force}
+        if($Prompt.Contains('HISTORY') -and $mock.history){return 'HISTORY'}
         if($Prompt.Contains('YES')){if($mock.consent){return 'YES'}else{return 'NO'}}
         'https://demo.example.workers.dev'
     }
@@ -231,14 +232,13 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
             if($mock.fail){throw 'Offline'}
             return @{state=$mock.decision;relay=$mock.destination}
         }
-        if($Uri -eq "$mockRelay/v3/capabilities"){
-            Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 404
-            return @{ok=$false}
-        }
         Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 200
-        if($Uri -ne "$mockRelay/v2"){throw 'Unexpected destination'}
+        if($Uri -eq "$mockRelay/v3/capabilities"){
+            return @{ok=$true;version=3;seq=0;hash=$null;epoch='a'*32;parser=1;sources=2;limit=16384;gzip=$false}
+        }
+        if($Uri -ne "$mockRelay/v3" -or (Get-TestDigest $Body) -cne $Headers['X-Meter-Digest']){throw 'Unexpected destination'}
         $mock.outbound+=@(@{proof=$Headers.Authorization;raw=$Body;obj=($Body|ConvertFrom-Json)})
-        return @{ok=$true;version=2}
+        return @{ok=$true;version=3;epoch='a'*32;seq=1;hash=$Headers['X-Meter-Digest'];committed=$true}
     }
     function Invoke-TestEvent {
         [IO.File]::Delete("$data\state.json")
@@ -293,6 +293,9 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock.decision='pending'
     & $app prepare -TeamLink $mockLink
     & $app run
+    & $app ungroup
+    $pendingSetting=([Net.NetworkCredential]::new('',(Get-Content "$data\team.bin" -Raw|ConvertTo-SecureString)).Password)|ConvertFrom-Json
+    Assert-True ($pendingSetting.noSources -eq $true) 'a member can disable grouping before team approval'
     $mock.decision='cancelled'
     & $app forget
     Assert-True ($mock.requests[-1].raw -ceq '{"action":"cancel"}' -and !(Test-Path "$data\team.bin")) 'withdraw request on forget'
@@ -311,10 +314,17 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Invoke-TestEvent
     Assert-True ($mock.outbound.Count -eq 0 -and !(Test-Path "$data\device.bin") -and (Get-Label) -eq 'team-retry') 'no upload to substituted relay'
     $mock.destination=$mockRelay
+    $mock.consent=$false
+    $scanner='console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-02",n:30,i:25,c:15,o:5,b:[["C","C","H","R",1,25,5,15]]}]}))'
+    Set-Content "$homeDir\local.mjs" $scanner
     Invoke-TestEvent
     Assert-True ((Test-Path "$data\device.bin") -and !(Test-Path "$data\team.bin") -and (Get-Label) -eq 'sent' -and $mock.outbound.Count -eq 1) 'first report follows approval automatically'
     $first=$mock.outbound[0]
     Assert-True ($first.raw -notmatch 'demo@|email|binding|proof' -and $first.obj.days.Count -eq 1 -and (Get-TestDigest ($first.proof.Substring(7))) -eq $issued.obj.device -and $first.proof -ne $issued.proof) 'separate device key matches digest and usage excludes email'
+    Assert-True ($first.obj.parser -eq 2 -and $first.obj.sourceSince -lt $first.obj.groupSince -and $first.obj.local[0].b[0][1] -ceq 'C') 'full source history defaults on after both hooks and team approval, with no extra menu confirmation'
+    $expectedStart=([DateTimeOffset]::FromUnixTimeMilliseconds([long]$first.obj.sourceSince)).ToOffset([TimeSpan]::FromHours(8))
+    Assert-True ($expectedStart.ToString('yyyy-MM-dd HH:mm') -ceq '2026-11-03 00:00') 'automatic backfill starts at Shanghai midnight, 31 calendar days inclusive'
+    & $app ungroup
     # Pilot using an isolated, frozen UTC clock. Record only synthetic fields.
     $entryBefore=Get-Content "$data\device.bin" -Raw
     $mock.consent=$false
@@ -324,7 +334,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $pilotScript=(Get-Content -Raw -LiteralPath $app).Replace('$since=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()','$since=1796255998000')
     Set-Content -LiteralPath $app -Value $pilotScript
     & $app groups
-    $mock.v3=@{seq=0;hash=$null;epoch='a'*32;simulation='rate';data=@();checks=0}
+    $mock.v3=@{seq=1;hash=(Get-TestDigest $first.raw);epoch='a'*32;simulation='rate';data=@();checks=0}
     $scanner='console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-03",n:30,i:25,c:15,o:5,b:[["C","O","S","R",1,20,5,10]]}]}))'
     Set-Content "$homeDir\local.mjs" $scanner
     function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec,[switch]$SkipHttpErrorCheck,$StatusCodeVariable,$ResponseHeadersVariable){
@@ -343,7 +353,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
                 Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 401
                 return @{ok=$false}
             }
-            return @{ok=$true;version=3;seq=$server.seq;hash=$server.hash;epoch=$server.epoch;parser=1;limit=16384;gzip=$false}
+            return @{ok=$true;version=3;seq=$server.seq;hash=$server.hash;epoch=$server.epoch;parser=1;sources=2;limit=16384;gzip=$false}
         }
         if($Uri -ne "$mockRelay/v3" -or (Get-TestDigest $Body) -cne $Headers['X-Meter-Digest']){throw 'Bad body digest or destination'}
         $v=$Body|ConvertFrom-Json
@@ -360,7 +370,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ($mock.v3.pilot -and $qstate.queue.count -eq 1 -and $qstate.status -eq 'pending' -and $qstate.next -ge [DateTimeOffset]::UtcNow.AddMinutes(58).ToUnixTimeSeconds()) '429 respects Retry-After and retains staged batch'
     $mock.v3.simulation='bad'
     Invoke-TestEvent
-    Assert-True ((Get-Label) -eq 'bad-receipt' -and $mock.v3.seq -eq 0 -and $mock.v3.data.Count -eq 1) 'generic success cannot clear v3 queue'
+    Assert-True ((Get-Label) -eq 'bad-receipt' -and $mock.v3.seq -eq 1 -and $mock.v3.data.Count -eq 1) 'generic success cannot clear v3 queue'
     $mock.v3.simulation='lost'
     Invoke-TestEvent
     $captured=$mock.v3.data[0]|ConvertFrom-Json
@@ -368,7 +378,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True (($mock.v3.data -join '') -notmatch 'email|proof|demo@|https|session|pin|binding' -and (Get-Label) -eq 'pending') 'no raw identifiers or body credentials after dropped ACK'
     $mock.v3.simulation='ok'
     Invoke-TestEvent
-    Assert-True ((Get-Label) -eq 'sent' -and $mock.v3.data.Count -eq 2 -and $mock.v3.seq -eq 1) 'committed lost receipt recovered on next event'
+    Assert-True ((Get-Label) -eq 'sent' -and $mock.v3.data.Count -eq 2 -and $mock.v3.seq -eq 2) 'committed lost receipt recovered on next event'
     $mock.v3.simulation='deny'
     $sampleTokens=117
     Invoke-TestEvent
@@ -377,6 +387,51 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock.v3.simulation='ok'
     Invoke-TestEvent
     Assert-True ((Get-Label) -eq 'sent' -and !$mock.v3.pilot -and $mock.v3.data.Count -gt 2 -and ($mock.v3.data[2..($mock.v3.data.Count-1)] -join '') -notmatch 'groupSince|"b"') 'disabling evidence strips pending groups and preserves enrollment'
+    $entry=Get-Content "$data\device.bin" -Raw
+    $mock.consent=$false
+    & $app sources
+    Assert-True ($entry -ceq (Get-Content "$data\device.bin" -Raw)) 'declined expansion preserves the original binding'
+    $mock.history=$true
+    & $app sources
+    $scanner='console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-03",n:30,i:25,c:15,o:5,b:[["C","C","H","R",1,25,5,15]]}]}))'
+    Set-Content "$homeDir\local.mjs" $scanner
+    Invoke-TestEvent
+    $wide=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ((Get-Label) -eq 'sent' -and $wide.parser -eq 2 -and $wide.local[0].b[0][1] -ceq 'C' -and $wide.sourceSince -lt $wide.groupSince) 'expanded historical aggregates reach the negotiated receiver'
+    Assert-True ($mock.v3.data[-1] -notmatch 'email|proof|demo@|https|session|pin|binding|test') 'expanded payload excludes raw identity and gateway details'
+    & $app ungroup
+    # Simulate a real 0.8 DPAPI object without the new preference property.
+    function Read-SampleDevice {
+        $protected=Get-Content -LiteralPath "$data\device.bin" -Raw|ConvertTo-SecureString
+        return [Net.NetworkCredential]::new('',$protected).Password|ConvertFrom-Json
+    }
+    function Save-SampleDevice($entry) {
+        $str=ConvertTo-SecureString ($entry|ConvertTo-Json -Compress) -AsPlainText -Force
+        [IO.File]::WriteAllText("$data\device.bin",($str|ConvertFrom-SecureString))
+    }
+    $oldSample=Read-SampleDevice
+    $oldSample.PSObject.Properties.Remove('sourceSince')
+    Save-SampleDevice $oldSample
+    Set-Content "$homeDir\local.mjs" $originalScanner
+    Invoke-TestEvent
+    Assert-True (!$mock.v3.pilot -and ($mock.v3.data[-1]|ConvertFrom-Json).parser -eq 1) 'an explicit 0.8 opt-out remains off across upgrade'
+    $oldSample.groupSince=1796250000000
+    $oldSample|Add-Member -Name boundAt -Value ([long]1796255900000) -MemberType NoteProperty -Force
+    Save-SampleDevice $oldSample
+    Set-Content "$homeDir\local.mjs" $scanner
+    $before=$mock.v3.checks
+    & $app pause
+    & $app run
+    Assert-True ($mock.v3.checks -eq $before) 'paused upgrade stays paused'
+    & $app resume
+    & $app run
+    $converted=Read-SampleDevice
+    Assert-True ($converted.sourceSince -eq $oldSample.boundAt -and $converted.key -ceq $oldSample.key -and $converted.binding -ceq $oldSample.binding) 'default all-source migration preserves identity and exact account switch time'
+    $sent=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ($sent.parser -eq 2 -and $sent.sourceSince -eq $oldSample.boundAt) 'upgraded device resamples history immediately'
+    $before=$mock.v3.checks
+    & $app run
+    Assert-True ($before -eq $mock.v3.checks) 'normal cooldown resumes after the first automatic refresh'
     $busy=[IO.File]::Open("$data\gate",'Open','ReadWrite','None')
     try{
         $before=$mock.v3.checks

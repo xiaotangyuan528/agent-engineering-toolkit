@@ -4,6 +4,7 @@ function Invoke-MeterQueue($binding,[hashtable]$operation){
     if(!$script:meterNode){$script:meterNode=Get-MeterRuntime}
     if(!$script:meterNode){$script:stage='runtime-error';throw 'Runtime unavailable'}
     $operation.consent=[long]$binding.groupSince
+    $operation.scope=[long]$binding.sourceSince
     $operation.secret=Hash-Value "$($binding.key)|meter/outbox/v1"
     try{
         $inputJson=ConvertTo-Json -InputObject $operation -Depth 20 -Compress
@@ -18,11 +19,16 @@ function Invoke-MeterQueue($binding,[hashtable]$operation){
     if($result.stats){$script:queueInfo=$result.stats}
     return $result
 }
+function Get-MeterStaging {
+    Get-ChildItem -LiteralPath $dir -File | Where-Object Name -Match '^(?:staging|sources)-.+\.bin$'
+}
 function Save-MeterSnapshot($binding,$sample){
     # A power loss between collecting and opening SQLite leaves a sealed file.
-    $files=@(Get-ChildItem -LiteralPath $dir -Filter 'staging-*.bin' -File)
+    $files=@(Get-MeterStaging)
     if($files.Count -ge 20){$script:stage='queue-full';throw 'Staging directory full'}
-    $slot=Join-Path $dir ('staging-'+[guid]::NewGuid().ToString('N')+'.bin')
+    # Old clients must never import a broader total as an ungrouped estimate.
+    $prefix=if($sample.sourceSince){'sources-'}else{'staging-'}
+    $slot=Join-Path $dir ($prefix+[guid]::NewGuid().ToString('N')+'.bin')
     Save-Secret @{binding=$binding.binding;sample=$sample} $slot
 }
 function Import-MeterSnapshots($binding){
@@ -41,8 +47,8 @@ function Import-MeterSnapshots($binding){
             $script:legacyIssue=$true
         }
     }
-    foreach($file in @(Get-ChildItem -LiteralPath $dir -Filter 'staging-*.bin' -File|Sort-Object CreationTimeUtc,Name)){
-        if($file.Name -cnotmatch '^staging-[a-f0-9]{32}\.bin$' -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected staging file'}
+    foreach($file in @(Get-MeterStaging | Sort-Object CreationTimeUtc,Name)){
+        if($file.Name -cnotmatch '^(?:staging|sources)-[a-f0-9]{32}\.bin$' -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected staging file'}
         $slot=Get-SecretFile $file.FullName
         if($slot.binding -cne $binding.binding){$script:stage='device-conflict';throw 'Changed binding'}
         $added=Invoke-MeterQueue $binding @{action='enqueue';sample=$slot.sample;cutover=$cut}

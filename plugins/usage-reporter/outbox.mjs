@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {existsSync,lstatSync} from 'node:fs'
 
-export const client='0.8.0'
+export const client='0.9.0'
 const capacity=16*1024*1024,limit=16384,dayMs=86400000
 const sha=s=>createHash('sha256').update(s).digest('hex')
 const valid=x=>Number.isSafeInteger(x)&&x>=0
@@ -18,13 +18,15 @@ const fingerprint=row=>sha(JSON.stringify(row))
 const bytes=x=>Buffer.byteLength(JSON.stringify(x))
 const fieldList=['ok','unverified','local-error','official-error','unavailable']
 const qualities=['ok','unverified','partial','local-error','empty']
-function groups(list,row){
- check(Array.isArray(list)&&list.length&&list.length<=24)
+function groups(list,row,expanded=false){
+ check(Array.isArray(list)&&list.length&&list.length<=(expanded?72:24))
  const used=new Set(),left=[row.i,row.o,row.c]
  const columns=list.map(g=>{
   check(Array.isArray(g)&&g.length===8)
   const [h,p,e,b,k,i,o,c]=g
-  check(['O','C','X','U'].includes(h)&&p==='O'&&(e==='S'||e==='H'&&h==='O')&&['R','L','D'].includes(b))
+  const codes=['O','C','X','U']
+  check(codes.includes(h)&&codes.includes(p)&&(expanded||p==='O')&&['R','L','D'].includes(b))
+  check(p==='U'?e==='U':e==='S'||e==='H'&&h===p)
   check([k,i,o,c].every(valid)&&k>0&&k<=i+o&&c<=i)
   left[0]-=i;left[1]-=o;left[2]-=c
   const key=h+p+e+b
@@ -34,8 +36,8 @@ function groups(list,row){
  check(left.every(valid)&&left[2]<=left[0])
  return columns.sort((a,b)=>a.join().localeCompare(b.join()))
 }
-export function clean(s,{cutover=0,consent=0,legacy=false}={}){
- check(s&&valid(s.t)&&s.t>0&&valid(cutover)&&valid(consent))
+export function clean(s,{cutover=0,consent=0,scope=0,legacy=false}={}){
+ check(s&&valid(s.t)&&s.t>0&&valid(cutover)&&valid(consent)&&valid(scope))
  const today=date(s.t),cut=cutover?date(cutover):''
  check(cutover<=s.t||legacy,'clock-conflict')
  const plan=s.plan==='prolite'?'pro':s.plan,p=s.p??null
@@ -44,9 +46,18 @@ export function clean(s,{cutover=0,consent=0,legacy=false}={}){
  check(fieldList.includes(state)&&qualities.includes(coverage))
  const out={t:s.t,plan,p,state,coverage}
  const groupSince=!legacy&&consent&&consent<=s.t&&s.groupSince===consent?consent:0
+ const sourceSince=groupSince&&scope&&s.sourceSince===scope?scope:0
+ if(sourceSince)check(sourceSince>=cutover&&sourceSince<=groupSince)
  for(const source of ['days','local']){
   const data=s[source]??[]
   check(Array.isArray(data)&&data.length<=(source==='local'?31:90))
+  // An old sealed staging file may be imported after consent was revoked.
+  // Its totals include all routes. Never send them as plain OpenAI values.
+  if(source==='local'&&s.sourceSince&&!sourceSince){
+   out.local=[];out.coverage='unverified'
+   if(out.state==='ok')out.state='unverified'
+   continue
+  }
   const seen=new Set()
   out[source]=[]
   for(const row of data){
@@ -59,7 +70,13 @@ export function clean(s,{cutover=0,consent=0,legacy=false}={}){
     const {i,o,c}=row
     check([i,o,c].every(valid)&&c<=i&&i+o===n)
     Object.assign(value,{i,o,c})
-    if(groupSince&&d>=date(groupSince)&&row.b!=null)value.b=groups(row.b,value)
+    if(groupSince&&d>=date(sourceSince||groupSince)&&row.b!=null)value.b=groups(row.b,value,!!sourceSince)
+    if(sourceSince){
+     check(d>=date(s.t-30*dayMs)&&at==null)
+     if(d>date(sourceSince)){
+      check(value.b&&value.b.reduce((n,g)=>n+g[5]+g[6],0)===n)
+     }
+    }
    }
    if(at!=null){
     check(valid(at)&&at>0&&at<=s.t&&at>=s.t-90*dayMs)
@@ -70,6 +87,7 @@ export function clean(s,{cutover=0,consent=0,legacy=false}={}){
   out[source].sort((a,b)=>a.d.localeCompare(b.d))
  }
  if(groupSince)out.groupSince=groupSince
+ if(sourceSince)out.sourceSince=sourceSince
  if(legacy)out.legacy=true
  if(!legacy&&!['official-error','unavailable'].includes(state)&&(s.officialRead===true||s.coveredFrom)){
   if(s.coveredFrom)check(isDay(s.coveredFrom)&&s.coveredFrom<=today)
@@ -79,7 +97,14 @@ export function clean(s,{cutover=0,consent=0,legacy=false}={}){
  }
  return out
 }
-function redact(s,consent){
+function redact(s,consent,scope){
+ if(s.sourceSince&&(s.sourceSince!==scope||s.groupSince!==consent)){
+  // After withdrawal only the separately obtained official values can leave.
+  // The next ordinary scan rebuilds eligible legacy estimates independently.
+  s.local=[];delete s.sourceSince;delete s.groupSince
+  s.coverage='unverified'
+  if(s.state==='ok')s.state='unverified'
+ }
  if(!s.groupSince||s.groupSince!==consent){
   for(const r of s.local)delete r.b
   delete s.groupSince
@@ -90,6 +115,7 @@ const mark=(kind,{at,...row},s)=>fingerprint([kind==='local'?(s.legacy||at!=null
 function emptyPart(s){
  const p={t:s.t,plan:s.plan,p:s.p,state:s.state,coverage:s.coverage,days:[],local:[]}
  if(s.groupSince)p.groupSince=s.groupSince
+ if(s.sourceSince)p.sourceSince=s.sourceSince
  if(s.legacy)p.legacy=true
  return p
 }
@@ -121,7 +147,7 @@ export function chunks(s,baseline={},size=limit){
  return result
 }
 function packet(meta,part){
- const obj={v:3,epoch:meta.epoch,seq:meta.seq+1,client,parser:1,...part}
+ const obj={v:3,epoch:meta.epoch,seq:meta.seq+1,client,parser:part.sourceSince?2:1,...part}
  const raw=JSON.stringify(obj)
  check(Buffer.byteLength(raw)<=limit,'oversize-day')
  return {raw,hash:sha(raw),seq:obj.seq}
@@ -174,7 +200,7 @@ function operate(db,op,secret){
  const put=(key,value)=>run('INSERT OR REPLACE INTO settings VALUES(?,?)',key,seal(key,value))
  const remove=key=>run('DELETE FROM settings WHERE k=?',key)
  const meta=load('state')||{seq:0,epoch:null,baseline:{}}
- const consent=op.consent||0
+ const consent=op.consent||0,scope=op.scope||0
  const status=()=>{
   const r=get("SELECT count(*) count,count(CASE WHEN held IS NOT NULL THEN 1 END) held,coalesce(sum(length(body)),0) bytes,min(t) oldest FROM pending")
   const used=Math.floor(100*r.bytes/capacity)
@@ -184,6 +210,9 @@ function operate(db,op,secret){
  if(op.action==='status')return {stats:status(),protocol:meta.epoch?3:2}
  if(op.action==='enqueue'){
   const s=clean(op.sample,op)
+  // 0.8 cannot redact broader totals on withdrawal. Block it at SQLite
+  // open before any expanded row becomes visible, including after a crash.
+  if(s.sourceSince)db.exec('PRAGMA user_version=2')
   const id=fingerprint(s)
   if(!get('SELECT 1 FROM pending WHERE id=?',id)&&(!op.legacy||!get('SELECT 1 FROM imported WHERE id=?',id))){
    const record=seal(id,s)
@@ -223,16 +252,17 @@ function operate(db,op,secret){
    run("UPDATE pending SET held='expired' WHERE held IS NULL AND t<?",now-90*dayMs)
    const row=get('SELECT * FROM pending WHERE held IS NULL ORDER BY rowid LIMIT 1')
    if(!row)return {empty:true,stats:status()}
-   const s=redact(open(row.id,row.body),consent)
+   const s=redact(open(row.id,row.body),consent,scope)
    check(!legacy||!s.groupSince,'wait-relay')
    check(s.t<=now+300000,'clock-conflict')
    const max=legacy?20000:Math.min(limit,cap.limit)
    flight={id:row.id,v3:!legacy,max,parts:legacy?[s]:chunks(s,meta.baseline,max)}
-  }else if(flight.v3&&flight.parts.some(x=>x.groupSince&&x.groupSince!==consent)){
-   for(const p of flight.parts)redact(p,consent)
+  }else if(flight.v3&&flight.parts.some(x=>x.groupSince&&x.groupSince!==consent||x.sourceSince&&x.sourceSince!==scope)){
+   for(const p of flight.parts)redact(p,consent,scope)
    delete flight.sealed
   }
   const head=flight.parts[0]
+  check(!head.sourceSince||cap.sources===2,'wait-relay')
   check(head.t>=now-90*dayMs,'expired')
   if(!flight.sealed){flight.sealed=sealed(meta,flight);put('flight',flight)}
   return {message:wire(flight.sealed,cap,legacy),stats:status()}
@@ -304,14 +334,14 @@ export function offline(dir,secret,op){
  try{
   db.exec('PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF;')
   const version=db.prepare('PRAGMA user_version').get().user_version
-  check(version<=1,'newer-storage')
+  check(version<=2,'newer-storage')
   db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
   try{
    if(version===0)db.exec('CREATE TABLE settings(k TEXT PRIMARY KEY,val BLOB NOT NULL); CREATE TABLE pending(id TEXT PRIMARY KEY,t INTEGER NOT NULL,body BLOB NOT NULL,held TEXT); CREATE TABLE imported(id TEXT PRIMARY KEY); PRAGMA user_version=1')
    const result=operate(db,op,secret)
    db.exec('COMMIT')
    return result
-  }catch(e){db.exec('ROLLBACK');throw e}
+  }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
  }finally{db.close()}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){

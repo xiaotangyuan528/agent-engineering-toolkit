@@ -15,7 +15,7 @@ import {test} from 'node:test'
 const settings=(i,route='openai',id=th)=>({timestamp:fileStamp(i),type:'event_msg',payload:{type:'thread_settings_applied',thread_id:id,thread_settings:{model_provider_id:route}}})
 const parent=(i,key,n)=>({...lr(i,key,n),payload:{...lr(i,key,n).payload,thread_id:'parent'}})
 const source=(rows,name='thread.jsonl',folder='sessions')=>({rows,folder,name})
-async function run(input,pin,thread=th,boundAt=0,previousPin='',groupSince=0){
+async function run(input,pin,thread=th,boundAt=0,previousPin='',groupSince=0,sourceSince=0){
  const root=mkdtempSync(join(tmpdir(),'meter-usage-')),files=[],dirs=new Set()
  try{
   for(const {rows,name,folder} of input){
@@ -26,7 +26,7 @@ async function run(input,pin,thread=th,boundAt=0,previousPin='',groupSince=0){
    writeFileSync(file,name.endsWith('.zst')?zstdCompressSync(bytes):bytes);files.push(file)
    utimesSync(file,now/1000,now/1000)
   }
-  return await scan(root,thread,pin,now,boundAt,previousPin,groupSince)
+  return await scan(root,thread,pin,now,boundAt,previousPin,groupSince,sourceSince)
  }finally{
   for(const file of files)unlinkSync(file)
   for(const dir of dirs)rmdirSync(dir)
@@ -180,4 +180,49 @@ test('optional source evidence begins with consent, after provider segmentation 
  assert.deepEqual(delta.local[0].b,[['O','O','H','D',1,50,0,0]])
  const other=await run([source([mt({creator_account_id:'other'}),lr(2,'private',55)])],pin,th,0,'',Date.parse(fileStamp()))
  assert.equal(other.local.length,0)
+})
+
+test('a verified custom-only thread may anchor the expanded scope but the old grant stays narrow',async()=>{
+ const logs=[source([mt({model_provider:'custom'}),lr(1,'gateway-id',140),ev(2,140,140)])]
+ assert.equal(sum(await run(logs,'',th,0,'',Date.parse(fileStamp()))),0)
+ const result=await run(logs,'',th,0,'',now,Date.parse(fileStamp()))
+ assert.equal(result.identity,pin)
+ assert.equal(result.state,'ok')
+ assert.deepEqual(result.local[0],{d:day,n:140,i:130,o:10,c:0,b:[['C','C','H','R',1,130,10,0]]})
+})
+test('grant backfills four categories without transferring provider names or unrelated identities',async()=>{
+ const logs=[source([mt(),lr(1,'official-r',100),ev(1,100,100),settings(2,'custom'),ev(3,155,55,15),
+  settings(4,'https://sensitive.example/key'),lr(5,'tenant-x',200),settings(6,null),ev(7,1000),ev(8,1040)]),
+  source([mt({id:'other',creator_account_id:'unrelated',model_provider:'custom'}),ev(8,501,501)],'unrelated.jsonl')]
+ const r=await run(logs,pin,th,0,'',now,Date.parse(fileStamp()))
+ assert.equal(r.state,'partial') // First cumulative-only row cannot be attributed.
+ assert.equal(sum(r),395)
+ const groups=r.local[0].b
+ assert.equal(groups.length,4)
+ assert.deepEqual(Object.fromEntries(groups.map(g=>[g[1],g[5]+g[6]])),{O:100,C:55,X:200,U:40})
+ assert.equal(r.local[0].c,15)
+ assert.doesNotMatch(JSON.stringify(r.local),/gateway|tenant|workspace|sensitive|https|unrelated|official|custom/i)
+})
+test('source scope honors consent, same-day replacement instant and rejects inherited or unverified rows',async()=>{
+ const logs=[source([mt({model_provider:'custom'}),ev(1,100,100),ev(3,150),ev(5,210),lr(6,'pass',40),parent(8,'inherited',400)])]
+ for(const [bound,from] of [[0,2],[2,0]]){
+  const r=await run(logs,pin,th,bound?Date.parse(fileStamp(bound)):0,'',now,Date.parse(fileStamp(from)))
+  assert.equal(sum(r),100)
+ }
+ const anon=source([mt({account_scoped:false}),ev(3,99,99)])
+ assert.equal(sum(await run([anon],pin,th,0,'',now,Date.parse(fileStamp()))),0)
+ assert.equal(sum(await run(logs,pin,th,0,pin,now,Date.parse(fileStamp()))),0)
+ assert.equal(sum(await run(logs,pin,th,0,'',0,Date.parse(fileStamp()))),0)
+})
+test('unknown provider with verified identity stays distinct from an unknown account',async()=>{
+ const logs=[source([mt({model_provider:null}),lr(1,'r',99),ev(1,99,99)])]
+ const r=await run(logs,pin,th,0,'',now,Date.parse(fileStamp()))
+ assert.deepEqual(r.local[0].b,[['U','U','U','R',1,89,10,0]])
+})
+
+test('response IDs reused by unrelated providers cannot erase legitimate usage',async()=>{
+ const file=source([mt(),lr(1,'shared',100),settings(2,'custom'),lr(3,'shared',80),ev(3,180,80)])
+ const r=await run([file,source(file.rows,'copy.jsonl')],pin,th,0,'',now,Date.parse(fileStamp()))
+ assert.equal(sum(r),180)
+ assert.deepEqual(r.local[0].b.map(g=>g[1]),['O','C'])
 })

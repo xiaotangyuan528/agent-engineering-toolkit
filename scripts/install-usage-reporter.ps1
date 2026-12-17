@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.8.0'
-$bundleSha = '953c4ff4dfd6b12046da4b142e196466418225692464ab56918c2ae47b3140ac'
+$version = '0.9.0'
+$bundleSha = 'a424a457c6d03df2b53f88e3c4cc29341334c16e32de2cf267061d2f45098aeb'
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
@@ -26,8 +26,12 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
         throw 'An upload without a corresponding device was found. Review local settings before joining.'
     } else {
         Write-Output "已选择团队安装。本人审核 SessionStart 和 Stop 后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
-        Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。来源分组默认关闭。'
+        Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。默认按 OpenAI、Custom、其他和未知来源分类补算，usage.cmd 选 9 可关闭。'
     }
+}
+if ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin'))) {
+    Write-Output '本团队默认按日上报近 31 天同账号的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。发生换绑时仅从换绑时刻起补算。'
+    Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
 }
 $codex = (Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (!$codex) {
@@ -104,7 +108,7 @@ function Write-UpgradeStep([string]$Step) {
 function Save-MeterRecovery([string]$Source,[string]$OldVersion) {
     # All writers, including the legacy hook, share the caller's gate.
     $items = @(Get-ChildItem -LiteralPath $Source -File -Force | Where-Object {
-        $_.Name -cmatch '^(?:device\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|staging-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
+        $_.Name -cmatch '^(?:device\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|(?:staging|sources)-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
     })
     $queue = Join-Path $Source 'outbox-v1.sqlite'
     $hasDb = Test-Path -LiteralPath $queue -PathType Leaf
@@ -125,7 +129,7 @@ function Save-MeterRecovery([string]$Source,[string]$OldVersion) {
 import {DatabaseSync,backup} from 'node:sqlite'
 const [, ,source,out]=process.argv
 const live=new DatabaseSync(source,{readOnly:true})
-if(live.prepare('PRAGMA user_version').get().user_version!==1)throw Error('Unknown data version')
+if(![1,2].includes(live.prepare('PRAGMA user_version').get().user_version))throw Error('Unknown data version')
 try{await backup(live,out)}finally{live.close()}
 const copy=new DatabaseSync(out)
 try{
@@ -213,7 +217,7 @@ if ($retire) {
 # Do not wait for unrelated remote marketplace catalogs to answer.
 $catalog = Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0','0.7.1')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0','0.7.1','0.8.0')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
 $changing = !$installed.Count -or $installed[0].version -cne $version
@@ -309,6 +313,9 @@ if ($TeamLink -and !$bound) {
     if (Test-Path -LiteralPath (Join-Path $storage 'paused')) { Write-Output '先前已暂停。本人在 usage.cmd 中选择恢复后才会申请。' }
 } else {
     Write-Output 'No account data was read or sent by this installer. No team settings were added.'
+}
+if (Test-Path -LiteralPath (Join-Path $storage 'device.bin')) {
+    Write-Output '已保留原绑定。本团队默认补算全来源，无需重新申请。请核对两项 Hook。'
 }
 Write-Output "Optional local controls: $(Join-Path $cache 'usage.cmd')"
 Write-Output 'In Codex Settings > Hooks, review SessionStart and Stop yourself. Start a new chat after both approvals.'

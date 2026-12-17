@@ -153,8 +153,8 @@ test('an upgrade during an outstanding request preserves the original client ver
  call('enqueue',{sample:sample()})
  const first=next()
  const code=readFileSync(new URL('../plugins/usage-reporter/outbox.mjs',import.meta.url),'utf8')
- const newer=await import('data:text/javascript;base64,'+Buffer.from(code.replace("client='0.8.0'","client='0.9.0'")).toString('base64'))
- assert.equal(newer.client,'0.9.0')
+ const newer=await import('data:text/javascript;base64,'+Buffer.from(code.replace("client='0.9.0'","client='0.9.1'")).toString('base64'))
+ assert.equal(newer.client,'0.9.1')
  const repeat=newer.offline(dir,key,{action:'next',cap}).message
  assert.deepEqual(repeat,first)
  ack(first)
@@ -184,4 +184,98 @@ test('91 day backlog holds expired snapshots and delivers recent data, including
  assert.equal(count,90)
  const stats=call('status').stats
  assert.equal(stats.count,2);assert.equal(stats.held,2)
+})
+
+function wide(){
+ const s=sample(),scope=now-30*86400000,consent=now
+ s.sourceSince=scope;s.groupSince=consent
+ s.local=[{d:day(0),i:345,o:30,c:54,n:375,b:[
+  ['O','O','H','R',1,100,10,40],['O','C','S','R',1,200,10,10],['X','X','H','L',2,25,5,4],['C','U','U','D',1,20,5,0]
+ ]}]
+ return {scope,consent,sample:s}
+}
+test('all-source packets require explicit scope and negotiated parser support',t=>{
+ const {dir,state,call,next,ack}=setup(t),opts=wide()
+ call('enqueue',opts)
+ const db=new DatabaseSync(join(dir,'outbox-v1.sqlite'))
+ assert.equal(db.prepare('PRAGMA user_version').get().user_version,2);db.close()
+ assert.throws(()=>next(opts),e=>e.reason==='wait-relay')
+ assert.equal(call('status').stats.count,1)
+ state.sources=2
+ const m=next(opts),body=JSON.parse(raw(m))
+ assert.equal(body.parser,2);assert.equal(body.sourceSince,opts.scope)
+ assert.equal(body.local[0].n,375)
+ assert.equal(body.local[0].b.length,4)
+ assert.equal(next(opts).hash,m.hash)
+ ack(m);assert.equal(call('status').stats.count,0)
+})
+test('withdrawal redacts expanded totals in staging, queues and sealed but uncommitted packets',t=>{
+ const {state,call,next,ack}=setup(t),opts=wide()
+ state.sources=2
+ call('enqueue',opts)
+ const before=next(opts)
+ const after=next()
+ assert.notEqual(after.hash,before.hash)
+ const body=JSON.parse(raw(after))
+ assert.equal(body.local.length,0)
+ assert.equal(body.days.length,90)
+ assert.equal(body.parser,1)
+ assert.doesNotMatch(raw(after),/sourceSince|groupSince|"b":/)
+ ack(after)
+ const late=clean(opts.sample)
+ assert.equal(late.local.length,0)
+ assert.equal(late.sourceSince,undefined)
+})
+test('strict validation rejects unsupported routes, incoherent totals and out-of-scope history',()=>{
+ const opts=wide(),data=opts.sample,row=data.local[0]
+ for(const item of [['O','url','S','R',1,1,0,0],['C','O','H','R',1,1,0,0],['C','U','H','R',1,1,0,0],['C','C','H','R',1,400,0,0]]){
+  assert.throws(()=>clean({...data,local:[{...row,b:[item]}]},opts))
+ }
+ assert.throws(()=>clean({...data,local:[{...row,b:row.b.slice(1)}]},opts))
+ assert.throws(()=>clean({...data,local:[{...row,d:day(31)}]},opts))
+ assert.equal(clean(data,{...opts,scope:0}).local.length,0)
+ assert.equal(clean(data,{...opts,consent:now-1}).local.length,0)
+})
+test('prior encrypted queues, expanded grant, crash recovery and account cutoff share one sequence',t=>{
+ const {state,call,next,ack}=setup(t),opts=wide()
+ call('enqueue',{sample:sample(1)})
+ const first=next()
+ call('enqueue',opts);state.sources=2
+ assert.equal(next(opts).hash,first.hash)
+ ack(first)
+ const second=next(opts)
+ assert.equal(second.seq,2);assert.equal(JSON.parse(raw(second)).parser,2)
+ state.hash=second.hash;state.seq=2
+ const lost=call('next')
+ assert.equal(lost.recover.hash,second.hash)
+ call('ack',{ack:lost.recover})
+ assert.equal(call('status').stats.count,0)
+ assert.throws(()=>clean(opts.sample,{...opts,cutover:now-1000}))
+})
+
+test('31 dense days split at date boundaries, replay correctly and compress only when negotiated',t=>{
+ const {call,state,next,ack}=setup(t),opts=wide(),b=[]
+ state.sources=2
+ for(const h of 'OCXU')for(const r of 'OCXU')for(const method of 'RLD'){
+  b.push([h,r,r==='U'?'U':'S',method,1,1200,50,30])
+  if(h===r&&r!=='U')b.push([h,r,'H',method,1,1200,50,30])
+ }
+ opts.sample.local=Array.from({length:31},(_,i)=>({d:day(i),n:b.length*1250,i:b.length*1200,o:b.length*50,c:b.length*30,b}))
+ call('enqueue',opts)
+ const seen=new Set()
+ let compressed=0,packets=0
+ for(;;){
+  const m=next(opts)
+  if(!m)break
+  packets++
+  assert.ok(Buffer.byteLength(raw(m))<=cap.limit)
+  assert.equal(next(opts).hash,m.hash)
+  if(m.gzip)compressed++
+  for(const row of JSON.parse(raw(m)).local){
+   assert.equal(row.b.length,57)
+   assert.ok(!seen.has(row.d));seen.add(row.d)
+  }
+  ack(m)
+ }
+ assert.equal(seen.size,31);assert.ok(packets>=3&&compressed>=1)
 })

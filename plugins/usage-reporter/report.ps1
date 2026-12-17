@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare','groups','ungroup')][string]$Mode='run',[string]$TeamLink)
+param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare','groups','sources','ungroup')][string]$Mode='run',[string]$TeamLink)
 $ErrorActionPreference='Stop'
 $dir=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
 $legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
@@ -36,7 +36,7 @@ function Save-Json($path,$value){
 }
 function Test-MeterBacklog {
     return ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath "$dir\outbox-v1.sqlite") -or
-        @(Get-ChildItem -LiteralPath $dir -Filter 'staging-*.bin*' -File).Count -gt 0)
+        @(Get-ChildItem -LiteralPath $dir -File | Where-Object Name -Match '^(?:staging|sources)-.+\.bin').Count -gt 0)
 }
 function Hash-Value([string]$s){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).ToLowerInvariant()}
 function Secret-Text($s){[Net.NetworkCredential]::new('', $s).Password}
@@ -55,6 +55,18 @@ function Get-TeamOrigin([string]$link){
 function Test-TeamRelay([string]$relay){
     return ($relay -cmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\z' -and
         (Hash-Value $relay) -ceq '3227aaea42047af23d00b3addd9aff18de47d8a81e2b543ce03f4e305a1480f7')
+}
+# Default only for this team's pinned destination, after approval and a
+# fresh account check. A stored zero is a deliberate opt-out, including v0.8.
+function Test-DefaultSourceScope($binding){
+    if($null -ne $binding.PSObject.Properties['sourceSince']){return $false}
+    if($null -ne $binding.PSObject.Properties['groupSince'] -and !$binding.groupSince){return $false}
+    return (Test-TeamRelay $binding.url)
+}
+function Get-SourceWindow([long]$at,[long]$cut){
+    $cn=[DateTimeOffset]::FromUnixTimeMilliseconds($at).ToOffset([TimeSpan]::FromHours(8))
+    $start=([DateTimeOffset]::new($cn.Date.AddDays(-30),$cn.Offset)).ToUnixTimeMilliseconds()
+    return [Math]::Max($cut,[long]$start)
 }
 function New-TeamSecret {
     [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
@@ -88,7 +100,9 @@ function Update-TeamEnrollment {
     switch -CaseSensitive ($result.state){
         'approved' {
             if(!(Test-TeamRelay $result.relay)){throw 'Unrecognized reporting service.'}
-            Save-Secret @{url=$result.relay;key=$entry.key;binding=$binding;team=$true}
+            $target=@{url=$result.relay;key=$entry.key;binding=$binding;team=$true}
+            if($entry.noSources){$target.groupSince=0;$target.sourceSince=0}
+            Save-Secret $target
             [IO.File]::Delete($join)
             Mark-State 'bound' 0
             return $true
@@ -191,7 +205,14 @@ if($Mode -eq 'status'){
     if(Test-Path $device){
         $identityDevice=Get-SecretFile
         "Account recognition: $([bool]$identityDevice.identify)"
-        "Source groups: $([bool]$identityDevice.groupSince)"
+        $defaultSources=Test-DefaultSourceScope $identityDevice
+        "Source groups: $([bool]($identityDevice.groupSince -or $defaultSources))"
+        "All source categories: $([bool]($identityDevice.sourceSince -or $defaultSources))"
+        if($defaultSources){Write-Host '  此团队默认启用全来源分组。两项 Hook 获批并核实账号后补算近 31 天。'}
+        if($identityDevice.sourceSince){
+            $first=[DateTimeOffset]::FromUnixTimeMilliseconds([long]$identityDevice.sourceSince).ToOffset([TimeSpan]::FromHours(8))
+            Write-Host "  全来源分组起点（北京时间） $($first.ToString('yyyy-MM-dd HH:mm:ss'))"
+        }
         if($identityDevice.identify){"Device reference: $(Device-Ref $identityDevice)"}
         if($identityDevice.clearPending){"Removal pending. Run hide again when online."}
     }
@@ -220,10 +241,37 @@ try{
         Mark-State 'waiting-for-hooks' 0
         return
     }
-    if($Mode -in 'groups','ungroup'){
-        if(!(Test-Path -LiteralPath $device)){throw 'Bind a device first'}
+    if($Mode -in 'groups','sources','ungroup'){
+        if(!(Test-Path -LiteralPath $device)){
+            if($Mode -eq 'ungroup' -and (Test-Path -LiteralPath $join)){
+                $request=Get-SecretFile $join
+                $request|Add-Member -NotePropertyName noSources -NotePropertyValue $true -Force
+                Save-Secret $request $join
+                Write-Host '本次团队申请已关闭来源分组，绑定后保留此选择。'
+                return
+            }
+            throw 'Bind a device first'
+        }
         $current=Get-SecretFile
-        if($Mode -eq 'groups'){
+        $scope=[long]0
+        if($Mode -eq 'sources'){
+            if($current.sourceSince){Write-Host '已开启全来源分类。输入 HISTORY 可以进一步补传授权范围内的历史。'}
+            Write-Host '只对已核实的本账号按日汇总 OpenAI、Custom、其他及未知来源。云端选择核算口径并可重算历史。'
+            Write-Host '新增内容只有分类代码、判断依据、记录条数及输入、输出、缓存数。不上报对话、代码、网址、登录凭证或原始标识。'
+            Write-Host '可重算分组保留 800 天。关闭后停止发送未提交的分类，已入库的历史按保留期处理。'
+            $choice=Read-Host '从现在开始请输入 YES。另同意补传最近 31 天内换绑后的可核实记录请输入 HISTORY。其他输入取消'
+            if($choice -cnotin 'YES','HISTORY'){return}
+            $since=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $scope=$since
+            if($choice -ceq 'HISTORY'){
+                $scope=Get-SourceWindow $since ([long]$current.boundAt)
+            }
+            if($scope -gt $since){throw 'Check the device clock before enabling sources'}
+            if($current.sourceSince -and [long]$current.sourceSince -le $scope){
+                Write-Host '当前已覆盖所选范围，保留原设置。'
+                return
+            }
+        }elseif($Mode -eq 'groups'){
             if($current.groupSince){Write-Host '已按本人选择开启来源分组。';return}
             Write-Host "只从开启时间起向已绑定团队补充已核实本账号的每日分类。上传来源类别、来源证据类型、计数依据、去重后数量、输入、输出和缓存数。用途为修复与核对统计规则。"
             Write-Host '来源分组可保留 800 天，前一版本及待核实尝试最多 120 天。关闭后不再发送待传分类，已入库历史按保留期处理。不会发送网址、会话内容、事件编号或其他账号的数量。'
@@ -231,9 +279,10 @@ try{
             $since=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         }else{$since=0}
         $current|Add-Member -NotePropertyName groupSince -NotePropertyValue $since -Force
+        $current|Add-Member -NotePropertyName sourceSince -NotePropertyValue $scope -Force
         Save-Secret $current
         Mark-State 'bound' 0
-        Write-Host $(if($since){'已开启以后采集的来源分组。'}else{'已关闭来源分组。'})
+        Write-Host $(if($scope){'已开启全来源分类，下一次会话事件将尝试同步。'}elseif($since){'已开启以后采集的来源分组。'}else{'已关闭来源分组。'})
         return
     }
     if($Mode -eq 'pause'){[IO.File]::WriteAllText($paused,'paused');return}
@@ -291,7 +340,7 @@ try{
             }
         }
         foreach($item in Get-ChildItem -LiteralPath $dir -File -Force){
-            if($item.Name -cmatch '^(?:staging-[a-f0-9]{32}\.bin(?:\.tmp)?|outbox-v1\.sqlite(?:-shm|-wal|-journal)?|enroll\.bin(?:\.tmp)?)$'){
+            if($item.Name -cmatch '^(?:(?:staging|sources)-[a-f0-9]{32}\.bin(?:\.tmp)?|outbox-v1\.sqlite(?:-shm|-wal|-journal)?|enroll\.bin(?:\.tmp)?)$'){
                 [IO.File]::Delete($item.FullName)
             }
         }
@@ -309,6 +358,9 @@ try{
         if(!$account){throw 'Review SessionStart and Stop first.'}
         $email=$account.email
         $plan=$account.plan
+        if(Test-TeamRelay $url){
+            Write-Host '该团队默认按日补算近 31 天内能核实归属的 OpenAI、Custom、其他和未知来源。输入、输出、缓存、条数和分类依据供云端重算。可在 usage.cmd 选 9 关闭。'
+        }
         Write-Host "请核对当前账号 $email ($plan) 和团队地址 $url 。同意后，将在会话事件上报最多 90 条官方日用量、最近 31 天本机同账号日计数、套餐、窗口使用率、采集状态与时间。包含接入前历史。不会上传完整邮箱或会话内容。"
         if((Read-Host '确认同意请输入 YES，其他输入取消') -cne 'YES'){return}
         $code=Secret-Text (Read-Host '请粘贴个人一次性绑定码（输入隐藏）' -AsSecureString)
@@ -338,6 +390,9 @@ try{
     $prior=if(Test-Path -LiteralPath $state){Get-Content -LiteralPath $state -Raw|ConvertFrom-Json}
     $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $cooling=$prior.next -gt $now
+    # Re-scan once on an in-place upgrade, without overriding retry or pause.
+    if($cooling -and $prior.status -in 'sent','partial','empty','unverified','local-error' -and
+        (Test-Path -LiteralPath $device) -and (Test-DefaultSourceScope (Get-SecretFile))){$cooling=$false}
     # The first eligible chat can start just after a resumed, retired chat.
     # Recheck once for a different session when enrollment has no verified pin.
     # Never accelerate a successful upload, an offline retry or a team request.
@@ -379,6 +434,13 @@ try{
         if($cfg.identify){try{Send-Identity $cfg changed}catch{}}
         return
     }
+    if(Test-DefaultSourceScope $cfg){
+        $start=Get-SourceWindow ([long]$snapshot.t) ([long]$cfg.boundAt)
+        if($start -gt $snapshot.t){throw 'Check the device clock before enabling sources'}
+        $cfg|Add-Member -NotePropertyName groupSince -NotePropertyValue ([long]$snapshot.t) -Force
+        $cfg|Add-Member -NotePropertyName sourceSince -NotePropertyValue $start -Force
+        Save-Secret $cfg
+    }
     $summary=Get-OfficialSummary $snapshot
     if($cfg.clearPending){
         try{Send-Identity $cfg off;$cfg.clearPending=$false;Save-Secret $cfg}catch{}
@@ -391,6 +453,9 @@ try{
     try{
         $env:METER_THREAD=$thread
         $env:METER_GROUP_SINCE=[string]$cfg.groupSince
+        $env:METER_SOURCE_SINCE=[string]$cfg.sourceSince
+        $env:METER_SCAN_AT=[string]$snapshot.t
+        if($cfg.sourceSince){$snapshot.sourceSince=[long]$cfg.sourceSince}
         if($cfg.groupSince){$snapshot.groupSince=[long]$cfg.groupSince}
         if($thread -and $cfg.boundAt -and !$cfg.pin){$attemptedSession=Hash-Value "$($cfg.key)|session|$thread"}
         $env:METER_PIN=$cfg.pin
@@ -442,7 +507,7 @@ try{
     }
     $stage='queue-error'
     try{
-        if(@(Get-ChildItem -LiteralPath $dir -Filter 'staging-*.bin' -File).Count -ge 20){
+        if(@(Get-MeterStaging).Count -ge 20){
             Import-MeterSnapshots $cfg
         }
         Save-MeterSnapshot $cfg $snapshot
