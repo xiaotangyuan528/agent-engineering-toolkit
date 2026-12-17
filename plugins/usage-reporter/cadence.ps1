@@ -8,9 +8,9 @@ function Get-MeterDay([DateTimeOffset]$when){
 }
 function Get-MeterSlot([string]$seed,[string]$day){
     $base=[DateTimeOffset]::ParseExact($day+'T09:00:00+08:00',"yyyy-MM-dd'T'HH:mm:sszzz",[Globalization.CultureInfo]::InvariantCulture)
-    # Stable for this device/day across restarts. Pick a new second each day.
-    $value=[Convert]::ToUInt32((Hash-Value "daily-v1/$seed/$day").Substring(0,8),16)
-    return $base.ToUnixTimeSeconds()+($value % 25200)
+    # One stable device slot. The Windows trigger adds up to 15 minutes per day.
+    $value=[Convert]::ToUInt32((Hash-Value "device-v2/$seed").Substring(0,8),16)
+    return $base.ToUnixTimeSeconds()+($value % 24300)
 }
 function Set-MeterAttempt($record,[string]$day){
     $tomorrow=[DateTime]::ParseExact($day,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture).AddDays(1)
@@ -21,14 +21,22 @@ function Set-MeterAttempt($record,[string]$day){
 function Read-MeterCadence($prior,$binding){
     if(Test-Path -LiteralPath $cadenceFile){
         $record=Get-SecretFile $cadenceFile
-        if($record.v -ne 1 -or $record.seed -cnotmatch '^[a-f0-9]{64}$' -or ($record.day -and $record.day -cnotmatch '^20\d\d-\d\d-\d\d$')){
+        if($record.v -notin 1,2 -or $record.seed -cnotmatch '^[a-f0-9]{64}$' -or ($record.day -and $record.day -cnotmatch '^20\d\d-\d\d-\d\d$')){
             throw 'Check the sampling schedule'
         }
         $planned=Get-MeterDay ([DateTimeOffset]::FromUnixTimeSeconds([long]$record.next))
+        if($record.v -eq 1){
+            if($record.day){Set-MeterAttempt $record $record.day}
+            else{$record.next=Get-MeterSlot $record.seed (Get-MeterDay (Get-MeterClock))}
+            $record.v=2
+            Save-Secret $record $cadenceFile
+            $planned=Get-MeterDay ([DateTimeOffset]::FromUnixTimeSeconds([long]$record.next))
+        }
+        if($record.seed -cne $permit.seed){throw 'Schedule seed changed'}
         if($planned -cle $record.day -or $record.next -ne (Get-MeterSlot $record.seed $planned)){throw 'Check the next sampling time'}
         return $record
     }
-    $record=[pscustomobject]@{v=1;seed=(New-TeamSecret);day='';next=[long]0;outcome='';summary=$null;count=0;repair=$false;waiting=$false}
+    $record=[pscustomobject]@{v=2;seed=$permit.seed;day='';next=[long]0;outcome='';summary=$null;count=0;repair=$false;waiting=$false}
     $record.next=Get-MeterSlot $record.seed (Get-MeterDay (Get-MeterClock))
     # A 0.9.0 installation may have read the official account today, but a
     # resumed chat belonged to a retired account. Recover verified local groups
@@ -48,7 +56,7 @@ function Read-MeterCadence($prior,$binding){
 }
 function Update-MeterWindow($record,[DateTimeOffset]$when){
     $today=Get-MeterDay $when
-    if($record.day -cge $today){return}
+    if(!$record.day -or $record.day -cge $today){return}
     $planned=Get-MeterDay ([DateTimeOffset]::FromUnixTimeSeconds([long]$record.next))
     # Inactive days (weekends, travel) do not create a Monday morning backlog.
     # If there actually was activity before an unused slot, honor it next time
@@ -67,21 +75,20 @@ function Update-MeterWindow($record,[DateTimeOffset]$when){
 function Test-MeterDue($record,[DateTimeOffset]$when){
     $today=Get-MeterDay $when
     if($record.day -cgt $today){$script:stage='clock-conflict';throw 'Check the computer date'}
+    if(!$record.day){return $true} # First binding, even before the daily slot.
     return $record.day -clt $today -and $when.ToUnixTimeSeconds() -ge [long]$record.next
 }
-function Wait-MeterStagger {
-    # Async hook only. Spread simultaneous launches without a resident process.
-    Start-Sleep -Milliseconds ([Security.Cryptography.RandomNumberGenerator]::GetInt32(15001))
+function Test-MeterPinConflict($binding,[string]$pin){
+    return ($binding -and $pin -and (($binding.pin -and $binding.pin -cne $pin) -or $binding.previousPin -ceq $pin))
 }
-function Start-MeterDailyRead([string]$address){
-    # Called only after collect.ps1 verified both hooks and the signed-in account.
+function Start-MeterDailyRead([string]$address,[string]$pin){
     if($cfg -and (Hash-Value "$($cfg.key)|$($address.ToLowerInvariant())") -cne $cfg.binding){return 'account-changed'}
-    if($cfg -and (Test-MeterForeignThread $cfg $thread)){return 'unverified'}
+    if(Test-MeterPinConflict $cfg $pin){return 'unverified'}
     if(Test-Path -LiteralPath $paused){return 'paused'}
     $nowAt=Get-MeterClock
     if(!(Test-MeterDue $cadence $nowAt)){return 'not-due'}
     # Reserve before the first usage RPC, even if it times out or the process
-    # dies. Subsequent hooks may deliver sealed data, never repeat this read.
+    # dies. Subsequent runs may deliver sealed data, never repeat this read.
     Set-MeterAttempt $cadence (Get-MeterDay $nowAt)
     $cadence.outcome='read-failed'
     $cadence.repair=$false

@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare','groups','sources','ungroup')][string]$Mode='run',[string]$TeamLink)
+param([ValidateSet('run','setup','check','bind','pause','resume','status','forget','identify','hide','prepare','groups','sources','ungroup')][string]$Mode='run',[string]$TeamLink,[switch]$Scheduled)
 $ErrorActionPreference='Stop'
 $dir=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
 $legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
@@ -10,6 +10,8 @@ if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::Rep
 foreach($file in Get-ChildItem -LiteralPath $dir -Force -Attributes ReparsePoint){throw 'Check the reporter files.'}
 $state="$dir\state.json"
 $cadenceFile="$dir\cadence.bin"
+$permitFile="$dir\consent.bin"
+$permit=$null
 $cadence=$null
 $cfg=$null
 $device="$dir\device.bin"
@@ -24,7 +26,7 @@ $script:retryAfter=0
 $script:queueInfo=$null
 . "$PSScriptRoot\delivery.ps1"
 . "$PSScriptRoot\cadence.ps1"
-$attemptedSession=$null
+. "$PSScriptRoot\schedule.ps1"
 function Write-MeterFile([string]$path,[string]$value){
     $tmp="$path.tmp"
     $stream=[IO.File]::Open($tmp,'Create','Write','None')
@@ -90,7 +92,7 @@ function Update-TeamEnrollment {
     $entry=Get-SecretFile $join
     if($entry.terminal){Mark-State ('team-'+$entry.terminal) 360;return $false}
     $identity=Read-ApprovedUsage -IdentityOnly
-    if(!$identity){Mark-State 'waiting-for-hooks' 0;return $false}
+    if(!$identity){Mark-State 'waiting-for-consent' 0;return $false}
     $address=$identity.email.Trim().ToLowerInvariant()
     $binding=Hash-Value "$($entry.key)|$address"
     if($entry.binding -and $entry.binding -cne $binding){Mark-State 'account-changed' 1;return $false}
@@ -139,7 +141,6 @@ function Mark-State($label,$delay,$count=0,[switch]$Daily){
     if($summary){$record.official=$summary}
     if($script:queueInfo){$record.queue=$script:queueInfo}
     if($label -in 'pending','bad-receipt','wait-relay'){$record.failures=[Math]::Min(9,([int]$prior.failures+1))}
-    if($label -eq 'unverified' -and $attemptedSession){$record.probe=$attemptedSession}
     Save-Json $state $record
 }
 function Get-OfficialSummary($sample){
@@ -175,20 +176,6 @@ function Get-MeterRuntime {
     }
     return $null
 }
-function Test-MeterForeignThread($binding,[string]$id){
-    if(!$id -or (!$binding.pin -and !$binding.previousPin -and !$binding.boundAt)){return $false}
-    $runtime=Get-MeterRuntime
-    if(!$runtime){return $false}
-    $env:METER_THREAD=$id
-    $env:METER_PIN=$binding.pin
-    $env:METER_BOUND_AT=$binding.boundAt
-    $env:METER_PREVIOUS_PIN=$binding.previousPin
-    try{
-        $probe=& $runtime "$PSScriptRoot\local.mjs" --thread-check 2>$null
-        if(!$LASTEXITCODE -and $probe){return [bool](($probe|ConvertFrom-Json).foreign)}
-    }catch{}
-    return $false
-}
 function Read-LocalTotals {
     $script:meterNode=Get-MeterRuntime
     if(!$script:meterNode){throw 'Local scanner unavailable'}
@@ -199,12 +186,12 @@ function Read-LocalTotals {
     throw 'Invalid local totals'
 }
 function Read-ApprovedUsage([switch]$IdentityOnly){
-    $approvedHooks=$false
+    if(!$permit){return $null}
+    $accountPin=$null
     $readSkip=$null
     . "$PSScriptRoot\collect.ps1"
-    if(!$approvedHooks){return $null}
-    if($IdentityOnly -or $readSkip){return @{email=$email;plan=$plan;skip=$readSkip}}
-    return @{email=$email;plan=$plan;snapshot=$snapshot;officialFailed=$officialFailed}
+    if($IdentityOnly -or $readSkip){return @{email=$email;plan=$plan;pin=$accountPin;skip=$readSkip}}
+    return @{email=$email;plan=$plan;pin=$accountPin;snapshot=$snapshot;officialFailed=$officialFailed}
 }
 function Mask-Account([string]$address){
     $parts=$address.ToLowerInvariant().Split('@')
@@ -225,13 +212,14 @@ function Send-Identity($binding,$action,$label){
     if(!$res.ok -or $res.identity -ne 1){throw 'Identity update failed'}
 }
 if($Mode -eq 'status'){
+    "Schedule authorized: $([bool](Get-MeterPermit))"
     if(Test-Path $device){
         $identityDevice=Get-SecretFile
         "Account recognition: $([bool]$identityDevice.identify)"
         $defaultSources=Test-DefaultSourceScope $identityDevice
         "Source groups: $([bool]($identityDevice.groupSince -or $defaultSources))"
         "All source categories: $([bool]($identityDevice.sourceSince -or $defaultSources))"
-        if($defaultSources){Write-Host '  此团队默认启用全来源分组。两项 Hook 获批并核实账号后补算近 31 天。'}
+        if($defaultSources){Write-Host '  此团队默认启用全来源分组。本人确认并核实账号后补算近 31 天。'}
         if($identityDevice.sourceSince){
             $first=[DateTimeOffset]::FromUnixTimeMilliseconds([long]$identityDevice.sourceSince).ToOffset([TimeSpan]::FromHours(8))
             Write-Host "  全来源分组起点（北京时间） $($first.ToString('yyyy-MM-dd HH:mm:ss'))"
@@ -245,7 +233,7 @@ if($Mode -eq 'status'){
         $timing=Get-SecretFile $cadenceFile
         if($timing.next){
             $notBefore=[DateTimeOffset]::FromUnixTimeSeconds([long]$timing.next).ToOffset([TimeSpan]::FromHours(8))
-            Write-Host "  每日错峰采集，下次最早（北京时间） $($notBefore.ToString('yyyy-MM-dd HH:mm:ss'))，等下一次有效会话。"
+            Write-Host "  每日错峰采集，下次最早（北京时间） $($notBefore.ToString('yyyy-MM-dd HH:mm:ss'))，由 Windows 定时触发。"
         }
     }
     "Paused: $(Test-Path $paused) | Bound: $(Test-Path $device) | Legacy pending: $(Test-Path $pending)"
@@ -268,7 +256,7 @@ try{
         }
         Save-Secret @{link=$TeamLink;proof=(New-TeamSecret);key=(New-TeamSecret);binding='';requested=$false;terminal=''} $join
         if(!(Test-Path $state)){[IO.File]::Delete($paused)}
-        Mark-State 'waiting-for-hooks' 0
+        Mark-State 'waiting-for-consent' 0
         return
     }
     if($Mode -in 'groups','sources','ungroup'){
@@ -315,13 +303,30 @@ try{
         Write-Host $(if($scope){'已开启全来源分类，下次达到错峰采集时间后同步。'}elseif($since){'已开启以后采集的来源分组。'}else{'已关闭来源分组。'})
         return
     }
-    if($Mode -eq 'pause'){[IO.File]::WriteAllText($paused,'paused');return}
-    if($Mode -eq 'forget'){[IO.File]::WriteAllText($paused,'paused')}
+    if($Mode -in 'pause','forget'){
+        Disable-MeterSchedule
+        if($Mode -eq 'pause'){Write-Host '已暂停，已移除本用户的统计任务。';return}
+    }
+    if($Mode -in 'setup','resume'){
+        if(Test-Path -LiteralPath $legacy){throw 'Check legacy enrollment'}
+        if(!(Enable-MeterSchedule)){return}
+        $Mode='run'
+    }
+    if($Mode -in 'run','check','identify','bind'){
+        if((Test-Path -LiteralPath $paused) -or (Test-Path -LiteralPath $legacy)){return}
+        $permit=Get-MeterPermit
+        if(!$permit){
+            if($Mode -ne 'run'){throw 'Open usage.cmd and confirm setup first.'}
+            # Do not overwrite a previous receipt or the v0.9.0 upgrade marker.
+            if(!(Test-Path -LiteralPath $state)){Mark-State 'waiting-for-consent' 0}
+            return
+        }
+    }
     if($Mode -in 'identify','hide','forget' -and (Test-Path $device)){
         $identityDevice=Get-SecretFile
         if($Mode -eq 'identify'){
             $account=Read-ApprovedUsage -IdentityOnly
-            if(!$account){throw 'Review both hooks first.'}
+            if(!$account){throw 'Open usage.cmd and confirm setup first.'}
             $email=$account.email
             if((Hash-Value "$($identityDevice.key)|$($email.ToLowerInvariant())") -ne $identityDevice.binding){throw 'Account changed'}
             $label=Mask-Account $email
@@ -378,20 +383,19 @@ try{
         [IO.File]::WriteAllText($paused,'paused')
         return
     }
-    if($Mode -eq 'resume'){[IO.File]::Delete($paused);return}
     if($Mode -eq 'bind'){
         if(Test-Path $join){throw 'Review the previous team request in usage.cmd first.'}
         if((Test-Path $device) -or (Test-Path $legacy) -or (Test-MeterBacklog)){throw 'Already bound. Keep the existing enrollment.'}
         $url=(Read-Host '团队提供的 HTTPS 中转地址 (workers.dev)').Trim().TrimEnd('/')
         if($url -notmatch '^https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$'){throw 'Invalid workers.dev URL'}
         $account=Read-ApprovedUsage -IdentityOnly
-        if(!$account){throw 'Review SessionStart and Stop first.'}
+        if(!$account){throw 'Open usage.cmd and confirm setup first.'}
         $email=$account.email
         $plan=$account.plan
         if(Test-TeamRelay $url){
             Write-Host '该团队默认按日补算近 31 天内能核实归属的 OpenAI、Custom、其他和未知来源。输入、输出、缓存、条数和分类依据供云端重算。可在 usage.cmd 选 9 关闭。'
         }
-        Write-Host "请核对当前账号 $email ($plan) 和团队地址 $url 。同意后，将每日错峰采集并在有效会话中上报最多 90 条官方日用量、最近 31 天本机同账号日计数、套餐、窗口使用率、采集状态与时间。包含接入前历史。不会上传完整邮箱或会话内容。"
+        Write-Host "请核对当前账号 $email ($plan) 和团队地址 $url 。同意后，将每日错峰采集并上报最多 90 条官方日用量、最近 31 天本机同账号日计数、套餐、窗口使用率、采集状态与时间。包含接入前历史。不会上传完整邮箱或会话内容。"
         if((Read-Host '确认同意请输入 YES，其他输入取消') -cne 'YES'){return}
         $code=Secret-Text (Read-Host '请粘贴个人一次性绑定码（输入隐藏）' -AsSecureString)
         if($code -cnotmatch '^[0-9a-f]{32}$'){throw 'Invalid code'}
@@ -408,9 +412,13 @@ try{
         $enrollment=@{url=$url;key=$key;binding=(Hash-Value "$key|$($email.ToLowerInvariant())")}
         if($replacement){
             $enrollment.boundAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            Write-Host '已换绑。请使用工作账号新建对话，原会话不能用于首次确认。'
+            Write-Host '已换绑。请保持工作账号登录。'
         }
         Save-Secret $enrollment
+        # The member confirmed this exact destination above. Re-scope only the
+        # existing local grant. This path cannot create or enable a task.
+        $permit.scope=Get-MeterConsentScope
+        Save-Secret $permit $permitFile
         [IO.File]::Delete($enrolling)
         [IO.File]::Delete($paused)
         Mark-State 'bound' 0
@@ -420,11 +428,21 @@ try{
     $prior=if(Test-Path -LiteralPath $state){Get-Content -LiteralPath $state -Raw|ConvertFrom-Json}
     $nowAt=Get-MeterClock
     $now=$nowAt.ToUnixTimeSeconds()
+    $manualCheck=$Mode -eq 'check'
+    $Mode='run'
     $cooling=$prior.next -gt $now
-    if($cooling -and $prior.status -notin 'sent','partial','empty','unverified','local-error','local-only','official-error','unavailable','delivered'){return}
+    if($cooling -and !$manualCheck -and $prior.status -notin 'sent','partial','empty','unverified','local-error','local-only','official-error','unavailable','delivered'){return}
     if((Test-Path $join) -and !(Test-Path $device)){
+        if($Scheduled -and $prior.status -in 'team-pending','team-retry','team-paused'){
+            # A logon before today's slot must not poll on every sign-in.
+            $last=Get-MeterDay ([DateTimeOffset]::Parse($prior.time))
+            $today=Get-MeterDay $nowAt
+            if($last -cge $today -or $now -lt (Get-MeterSlot $permit.seed $today)){return}
+        }
         $stage='team-retry'
         if(!(Update-TeamEnrollment)){return}
+        if(!(Get-MeterPermit)){throw 'Team scope changed'}
+        $prior=$null
     }
     $stage='check-local-state'
     $cfg=if(Test-Path -LiteralPath $device){Get-SecretFile}
@@ -453,32 +471,24 @@ try{
         }
         return
     }
-    $thread=$env:CODEX_THREAD_ID
-    if(!$thread -and [Console]::IsInputRedirected){
-        try{$thread=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id}catch{}
-    }
-    if($cfg -and $thread){$attemptedSession=Hash-Value "$($cfg.key)|session|$thread"}
-    if($cooling -and $prior.status -eq 'unverified' -and !$retry -and
-       (!$attemptedSession -or $prior.probe -ceq $attemptedSession)){return}
-
     $stage='read-failed'
     Mark-State 'checking' 5
-    if($due -or $repair){Wait-MeterStagger}
     if(Test-Path -LiteralPath $paused){return}
     $account=Read-ApprovedUsage -IdentityOnly:(!$due)
-    if(!$account){Mark-State 'waiting-for-hooks' 0;return}
+    if(!$account){Mark-State 'waiting-for-consent' 0;return}
     $email=$account.email
     if($cfg -and (Hash-Value "$($cfg.key)|$($email.ToLowerInvariant())") -cne $cfg.binding){
         Mark-State 'account-changed' 60
         if($cfg.identify){try{Send-Identity $cfg changed}catch{}}
         return
     }
+    if(Test-MeterPinConflict $cfg $account.pin){Mark-State 'unverified' 60;return}
     if($account.skip){
         if($account.skip -eq 'unverified'){Mark-State 'unverified' 60}
         return
     }
     if(!$due -and !$repair){
-        # A delivery retry verifies login and hook approval, but never reads
+        # A delivery retry verifies login and member consent, but never reads
         # account usage, checks the rate window, or scans the local logs.
         Import-MeterSnapshots $cfg
         $queue=Invoke-MeterQueue $cfg @{action='status'}
@@ -487,7 +497,6 @@ try{
         return
     }
     if($repair){
-        if(Test-MeterForeignThread $cfg $thread){Mark-State 'unverified' 60;return}
         $snapshot=@{days=@();p=$null;t=(Get-MeterClock).ToUnixTimeMilliseconds();plan=$account.plan;localOnly=$true}
         $officialFailed=$false
     }else{
@@ -517,18 +526,17 @@ try{
     $snapshot.coverage='local-error'
     $snapshot.officialRead=[bool](!$officialFailed -and !$repair)
     try{
-        $env:METER_THREAD=$thread
+        $env:METER_THREAD=$null
         $env:METER_GROUP_SINCE=[string]$cfg.groupSince
         $env:METER_SOURCE_SINCE=[string]$cfg.sourceSince
         $env:METER_SCAN_AT=[string]$snapshot.t
         if($cfg.sourceSince){$snapshot.sourceSince=[long]$cfg.sourceSince}
         if($cfg.groupSince){$snapshot.groupSince=[long]$cfg.groupSince}
-        if($thread -and $cfg.boundAt -and !$cfg.pin){$attemptedSession=Hash-Value "$($cfg.key)|session|$thread"}
-        $env:METER_PIN=$cfg.pin
+        $env:METER_PIN=if($account.pin){$account.pin}else{$cfg.pin}
         $env:METER_BOUND_AT=$cfg.boundAt
         $env:METER_PREVIOUS_PIN=$cfg.previousPin
         $sample=Read-LocalTotals
-        if($sample.state -in 'ok','partial','empty' -and $sample.identity -and (!$cfg.pin -or $cfg.pin -ceq $sample.identity)){
+        if($sample.state -in 'ok','partial','empty' -and $env:METER_PIN -and $env:METER_PIN -ceq $sample.identity){
             if(!$cfg.pin){
                 $cfg|Add-Member -NotePropertyName pin -NotePropertyValue $sample.identity -Force
                 Save-Secret $cfg
@@ -596,8 +604,11 @@ try{
     Send-MeterQueue $cfg
     Finish-MeterDelivery
 }catch{
+    if($Mode -in 'setup','resume','pause','forget' -and $_.Exception.Message -notin 'Withdrawal pending. Stay paused and retry when online.','Identity removal is pending. Retry hide when online before forgetting.'){
+        throw '请在当前 Windows 用户下检查任务计划程序权限、任务名称和插件文件。可用 usage.cmd 重试。'
+    }
     if($Mode -ne 'run'){
-        if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Review SessionStart and Stop first.','Review both hooks first.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}
+        if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Open usage.cmd and confirm setup first.','A different Windows task uses this name. No task was changed.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}
         throw 'Operation failed. Check your sign-in, code, network and endpoint.'
     }
     if(!$stage){$stage='check-local-state'}

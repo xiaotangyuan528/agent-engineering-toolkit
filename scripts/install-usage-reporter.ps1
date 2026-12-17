@@ -1,14 +1,15 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([string]$TeamLink,[switch]$MigrateLegacy)
+param([string]$TeamLink,[switch]$MigrateLegacy,[switch]$InstallOnly,[switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Windows.' }
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.9.1'
-$bundleSha = '60ea25f9f616c570065ee927ed02b32bf5309c019a03d73c8b6cc0c00707cab9'
+$version = '0.10.0'
+$bundleSha = '4752beb885a6f8fc1d9e45f6319287139ec891966551a80de8b33065eabd6887'
+if ($Uninstall -and ($InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Run -Uninstall separately.' }
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
@@ -19,18 +20,18 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
     $bound = (Test-Path -LiteralPath (Join-Path $storage 'device.bin') -PathType Leaf) -or
         ($MigrateLegacy -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin') -PathType Leaf))
     if ($bound) {
-        Write-Output '已检测到团队绑定。仅校验和升级插件，保留原设备、待传统计和暂停状态，不申请新团队。'
+        Write-Output '已检测到团队绑定。保留原设备、待传统计和暂停状态，不申请新团队。'
     } elseif ((Test-Path -LiteralPath (Join-Path $storage 'pending.json')) -or
         (Test-Path -LiteralPath (Join-Path $storage 'enroll.bin')) -or
         (Test-Path -LiteralPath (Join-Path $storage 'outbox-v1.sqlite'))) {
         throw 'An upload without a corresponding device was found. Review local settings before joining.'
     } else {
-        Write-Output "已选择团队安装。本人审核 SessionStart 和 Stop 后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
+        Write-Output "已选择团队安装。本人确认一次采集范围和 Windows 计划任务后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
         Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。默认按 OpenAI、Custom、其他和未知来源分类补算，usage.cmd 选 9 可关闭。'
     }
 }
-if ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin'))) {
-    Write-Output '每台设备按北京时间每日错峰采集一次，09:00 至 16:00 之间分配时间，到点后等有效会话。断网补发沿用原记录。'
+if (!$Uninstall -and ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin')))) {
+    Write-Output '绑定成功后首次采集，以后按北京时间每天 09:00 至 16:00 错峰采一次。电脑错过时，登录或唤醒后可补跑。断网补发沿用原记录。'
     Write-Output '本团队默认按日上报近 31 天同账号的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。发生换绑时仅从换绑时刻起补算。'
     Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
 }
@@ -49,7 +50,7 @@ function Read-CodexPluginData([string[]]$Arguments) {
 }
 
 function Test-ReporterBundle([string]$Root) {
-    $expected = @('.codex-plugin/plugin.json','cadence.ps1','collect.ps1','delivery.ps1','hooks/hooks.json','local.mjs','menu.ps1','outbox.mjs','report.ps1','run.cmd','usage.cmd')
+    $expected = @('.codex-plugin/plugin.json','cadence.ps1','collect.ps1','delivery.ps1','dispatch.ps1','local.mjs','menu.ps1','outbox.mjs','report.ps1','schedule.ps1','usage.cmd')
     $folder = Get-Item -LiteralPath $Root -Force
     if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid plugin root.' }
     $entries = @(Get-ChildItem -Force -LiteralPath $Root -Recurse)
@@ -109,7 +110,7 @@ function Write-UpgradeStep([string]$Step) {
 function Save-MeterRecovery([string]$Source,[string]$OldVersion) {
     # All writers, including the legacy hook, share the caller's gate.
     $items = @(Get-ChildItem -LiteralPath $Source -File -Force | Where-Object {
-        $_.Name -cmatch '^(?:device\.bin|cadence\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|(?:staging|sources)-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
+        $_.Name -cmatch '^(?:device\.bin|cadence\.bin|consent\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|(?:staging|sources)-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
     })
     $queue = Join-Path $Source 'outbox-v1.sqlite'
     $hasDb = Test-Path -LiteralPath $queue -PathType Leaf
@@ -162,11 +163,73 @@ function Assert-MeterDirectory([string]$Path) {
         @(Get-ChildItem -LiteralPath $Path -Force -Attributes ReparsePoint).Count) { throw 'Check the reporter directory for unexpected links.' }
 }
 
+# Uninstalling the application and revoking its schedule are independent of
+# forgetting a member. Do not delete a key, pending request, queue or day marker.
+function Remove-ReporterSchedule {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sid))).ToLowerInvariant()
+    $name = 'Codex Team Usage - '+$hash.Substring(0,12)
+    $description = 'Codex Team Usage | usage-reporter@agent-engineering-toolkit | '+$sid
+    $tasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -ieq $name })
+    if ($tasks.Count) {
+        $task = $tasks[0]
+        $owner = [string]$task.Principal.UserId
+        if ($owner -and $owner -notmatch '^S-1-') {
+            $owner = [Security.Principal.NTAccount]::new($owner).Translate([Security.Principal.SecurityIdentifier]).Value
+        }
+        $prefix = (Join-Path ([IO.Path]::GetFullPath($homeDir)) 'plugins\cache\agent-engineering-toolkit\usage-reporter\').Replace("'","''")
+        $entryPattern = [regex]::Escape($prefix)+'\d+\.\d+\.\d+\\dispatch\.ps1'''
+        if ($tasks.Count -ne 1 -or $owner -cne $sid -or $task.Description -cne $description -or
+            [string]$task.Principal.LogonType -ne 'Interactive' -or [string]$task.Principal.RunLevel -ne 'Limited' -or
+            $task.Actions.Count -ne 1 -or $task.Actions[0].Arguments -notmatch $entryPattern -or
+            $task.Actions[0].Execute -ine (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) {
+            throw '同名任务的用户、说明或路径与本插件不符，已停止。未移除其他计划任务。'
+        }
+    }
+    foreach ($file in 'consent.bin','consent.bin.tmp') {
+        $path = Join-Path $storage $file
+        if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::Delete($path) }
+    }
+    if ($tasks.Count) {
+        Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
+        if (@(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -ieq $name }).Count) {
+            throw '计划任务未能移除，请保留原绑定并重试。'
+        }
+        Write-Output '已移除本用户的 Codex Team Usage 定时任务。'
+    } else { Write-Output '未发现本插件的 Windows 定时任务。' }
+}
+function Remove-ReporterInstallation {
+    $current = @()
+    if (@($registeredMarkets | Where-Object { $_.name -ceq $market }).Count) {
+        $current = @((Read-CodexPluginData -Arguments @('list','--marketplace',$market)).installed |
+            Where-Object { $_.pluginId -ceq $plugin })
+    }
+    if ($current.Count -gt 1) { throw 'Multiple installations found. Check the plugin list.' }
+    if ($current.Count) { Assert-MeterSource $current[0] }
+    $guard = $null
+    try {
+        if (Test-Path -LiteralPath $storage) {
+            Assert-MeterDirectory $storage
+            try { $guard = [IO.File]::Open((Join-Path $storage 'gate'),'OpenOrCreate','ReadWrite','None') }
+            catch { throw '统计正在运行。请稍后再卸载。' }
+        }
+        Remove-ReporterSchedule
+        if ($current.Count) {
+            $null = Read-CodexPluginData -Arguments @('remove',$plugin)
+            $left = @((Read-CodexPluginData -Arguments @('list','--marketplace',$market)).installed |
+                Where-Object { $_.pluginId -ceq $plugin })
+            if ($left.Count) { throw '统计插件未完全移除，请稍后重试。' }
+        }
+        Write-Output '统计插件已卸载。保留原绑定、待传数据、暂停设置和当天采集记录，未移除其他插件。'
+    } finally {
+        if ($guard) { $guard.Dispose() }
+    }
+}
+
 $legacyName = 'usage-reporter@team-meter'
 $previousFolder = Join-Path $env:LOCALAPPDATA 'TeamCodexReporter'
 $storage = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
 $recovery = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit-Recovery'
-$node = Test-MeterRuntime
 $dataGate = $null
 $progressRecord = $null
 $mutexPath = Join-Path $env:LOCALAPPDATA '.TeamCodexReporterToolkit-upgrade.lock'
@@ -175,6 +238,11 @@ try {
 } catch { throw 'Another setup is active or the local profile is read-only. Try again later.' }
 try {
 $registeredMarkets = @((Read-CodexPluginData -Arguments @('marketplace','list')).marketplaces)
+if ($Uninstall) {
+    Remove-ReporterInstallation
+    return
+}
+$node = Test-MeterRuntime
 $oldMarkets = @($registeredMarkets | Where-Object { $_.name -ceq 'team-meter' })
 $oldPlugins = @()
 if ($oldMarkets.Count) {
@@ -216,19 +284,21 @@ if ($retire) {
     $bound = $true
 }
 # Do not wait for unrelated remote marketplace catalogs to answer.
-$catalog = Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
+$catalog = if (@($registeredMarkets | Where-Object { $_.name -ceq $market }).Count) {
+    Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
+} else { @{installed=@();available=@()} }
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0','0.7.1','0.8.0','0.9.0')))) {
-    throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cne $version))) {
+    throw '请先用已校验的同一安装脚本单独运行 -Uninstall，保留原绑定并移除统计插件及其计划任务，然后安装最新版。'
 }
-$changing = !$installed.Count -or $installed[0].version -cne $version
+$changing = !$installed.Count
 if ($installed.Count) { Assert-MeterSource $installed[0] }
 $sourceFolder = if ($retire) { $previousFolder } else { $storage }
 if (Test-Path -LiteralPath $sourceFolder) {
     Assert-MeterDirectory $sourceFolder
     if ($changing -or $retire) {
         try { $dataGate = [IO.File]::Open((Join-Path $sourceFolder 'gate'),'OpenOrCreate','ReadWrite','None') }
-        catch { throw 'A usage hook is running. Keep the current installation and retry shortly.' }
+        catch { throw 'A usage collection is running. Keep the current installation and retry shortly.' }
     }
 }
 if ($changing) {
@@ -266,7 +336,7 @@ if ($changing) {
     Assert-MeterSource $found[0]
     Test-ReporterBundle $found[0].source.path
     if ($dataGate) {
-        $from = if ($retire) { 'team-meter' } elseif ($installed.Count) { $installed[0].version } else { 'existing-storage' }
+        $from = if ($retire) { 'team-meter' } else { 'existing-storage' }
         Save-MeterRecovery $sourceFolder $from
     }
     $installedResult = Read-CodexPluginData -Arguments @('add',$plugin)
@@ -279,7 +349,7 @@ $cache = Join-Path $homeDir "plugins\cache\$market\usage-reporter\$version"
 Test-ReporterBundle $cache
 if ($retire) {
     # Install and verify the successor before retiring the old plugin. The new
-    # hook refuses to run while the earlier device.bin is present. Do not run
+    # reporter refuses to run while the earlier device.bin is present. Do not run
     # the old uninstaller, which also clears the local enrollment.
     if (!$progressRecord) { Save-MeterRecovery $sourceFolder 'team-meter' }
     if ($progressRecord) { Write-UpgradeStep 'migrating' }
@@ -301,25 +371,38 @@ if ($retire) {
     # exported. Directory.Move refuses an existing destination.
     [IO.Directory]::Move($previousFolder,$storage)
     if (!(Test-Path -LiteralPath (Join-Path $storage 'device.bin') -PathType Leaf)) {
-        throw 'Check migrated enrollment before enabling the hooks.'
+        throw 'Check migrated enrollment before enabling daily reporting.'
     }
-    Write-Output '已迁移原设备绑定、上报状态和暂停设置。无需再次申请。请审核新插件的两项 Hook。'
+    Write-Output '已迁移原设备绑定、上报状态和暂停设置。无需再次申请。请本人确认 Windows 定时运行。'
 }
 if ($progressRecord) { Write-UpgradeStep 'verified' }
 if ($dataGate) { $dataGate.Dispose(); $dataGate = $null }
 Write-Output "Installed and verified $plugin $version"
 if ($TeamLink -and !$bound) {
     & (Join-Path $cache 'report.ps1') -Mode prepare -TeamLink $TeamLink
-    Write-Output '团队接入已配置。安装器未读取账号或发送申请。本人审核两项 Hook 后，在下次会话事件自动申请。'
+    Write-Output '团队接入已配置。安装器未读取账号或发送申请。本人确认定时采集后自动申请。'
     if (Test-Path -LiteralPath (Join-Path $storage 'paused')) { Write-Output '先前已暂停。本人在 usage.cmd 中选择恢复后才会申请。' }
 } else {
     Write-Output 'No account data was read or sent by this installer. No team settings were added.'
 }
 if (Test-Path -LiteralPath (Join-Path $storage 'device.bin')) {
-    Write-Output '已保留原绑定。本团队默认补算全来源，无需重新申请。请核对两项 Hook。'
+    Write-Output '已保留原绑定。本团队默认补算全来源，无需重新申请。请核对定时采集范围。'
 }
 Write-Output "Optional local controls: $(Join-Path $cache 'usage.cmd')"
-Write-Output 'In Codex Settings > Hooks, review SessionStart and Stop yourself. Start a new chat after both approvals.'
+if ($InstallOnly) {
+    Write-Output '仅完成安装校验。尚未启动任何新任务。请成员本人打开上面的 usage.cmd 确认启用。'
+} elseif (Test-Path -LiteralPath (Join-Path $storage 'paused')) {
+    Write-Output '保留原暂停设置。可由成员本人在 usage.cmd 选 4 恢复。'
+} else {
+    & (Join-Path $cache 'report.ps1') -Mode setup
+    $display = Join-Path $storage 'state.json'
+    if (Test-Path -LiteralPath (Join-Path $storage 'consent.bin')) {
+        if (Test-Path -LiteralPath $display) {
+            $status = (Get-Content -Raw -LiteralPath $display | ConvertFrom-Json).status
+            Write-Output "本机最新状态 $status 。待审时，管理员批准后下次定时检查自动采集，也可打开 usage.cmd 选 1 立即检查审批。"
+        }
+    }
+}
 
 } finally {
     if ($dataGate) { $dataGate.Dispose() }

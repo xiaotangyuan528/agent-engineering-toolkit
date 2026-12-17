@@ -19,6 +19,10 @@ for($n=0;$n -lt 365;$n++){
     $quarters=[int[]]::new(28)
     foreach($seed in $seeds){
         $at=Get-MeterSlot $seed $name
+        if($at -ne (Get-MeterSlot $seed $name)){throw 'Unstable device slot'}
+        # Windows adds up to PT15M to the fixed daily trigger. Use reproducible synthetic jitter.
+        $jitter=[Convert]::ToUInt32((Hash-Value "fixture-delay/$seed/$name").Substring(0,8),16) % 901
+        $at+=$jitter
         $seconds=$at-$day.ToUnixTimeSeconds()-9*3600
         if($seconds -lt 0 -or $seconds -ge 25200){throw 'Daily slot outside Beijing working hours'}
         if(!$seen.Add($at)){$sameSecond++}
@@ -29,7 +33,8 @@ for($n=0;$n -lt 365;$n++){
     $maxQuarter=[Math]::Max($maxQuarter,[int]$maximum)
     $longest=[Math]::Max($longest,40-$seen.Count)
 }
-if($longest -gt 3 -or $maxQuarter -gt 12 -or @($hours|Where-Object {$_ -lt 1750 -or $_ -gt 2450}).Count){
+if($longest -gt 3 -or $maxQuarter -gt 12 -or @($hours|Where-Object {$_ -eq 0}).Count -or
+   @($seeds|ForEach-Object {Get-MeterSlot $_ '2027-01-01'}|Sort-Object -Unique).Count -lt 38){
     throw 'Synthetic slots are concentrated'
 }
 $check=[DateTimeOffset]::Parse('2028-02-28T16:00:00Z')
@@ -39,5 +44,5 @@ Set-MeterAttempt $record '2028-02-28'
 if($record.next -ne (Get-MeterSlot $record.seed '2028-02-29')){throw 'Leap day failed'}
 Set-MeterAttempt $record '2027-12-31'
 if($record.next -ne (Get-MeterSlot $record.seed '2028-01-01')){throw 'Year boundary failed'}
-Write-Output 'PASS 40 synthetic devices x 365 days, leap day, UTC conversion and year boundary'
+Write-Output 'PASS 40 synthetic devices x 365 days with simulated task jitter, leap day, UTC conversion and year boundary'
 [pscustomobject]@{slots=14600;hourly=$hours;peakDevicesInOne15MinSlot=$maxQuarter;sharedSecond=$sameSecond}|ConvertTo-Json -Compress

@@ -9,9 +9,9 @@
 
 ### 安装用量统计
 
-> 请帮我安装这个 Windows 用量统计插件，两个 Hook 留给我本人审批。https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
+> 请帮我安装这个 Windows 用量统计插件，启用窗口由我本人确认。https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
 
-安装后，在「设置 → Hooks」核对并审核 `SessionStart` 和 `Stop`。上述链接只配置本机统计。若要接入团队，请改用管理员提供的团队链接。选择团队安装并审核两项 Hook 后，会自动提交 Codex 登录邮箱，待管理员批准后才上报用量。查看[安装、权限、暂停和移除说明](INSTALL-USAGE.md)。
+已参加试用的成员请按[卸载旧任务并重装](INSTALL-USAGE.md#试用成员重装)操作，保留原绑定。上面的公开链接对未绑定的设备只配置本机统计。接入团队请使用管理员提供的团队链接。本人确认采集范围和 Windows 计划任务后，自动提交 Codex 登录邮箱申请。管理员批准后，首次绑定时采一次，以后每天错峰。无需审核 Hook 或新建聊天。查看[安装、权限、暂停和移除说明](INSTALL-USAGE.md)。
 
 ## 软件技术交接助手
 

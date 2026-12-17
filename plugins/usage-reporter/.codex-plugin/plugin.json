@@ -1,10 +1,9 @@
 {
   "name": "usage-reporter",
-  "version": "0.9.1",
-  "description": "适用于 Windows 版 Codex 和 Plus / Pro 账号。默认仅本机统计。选择团队安装链接后，亲自审核 SessionStart 和 Stop 将自动提交完整的 Codex 登录邮箱。管理员批准后按北京时间每日错峰采集一次。支持加密待传、暂停和解绑。团队绑定后默认分类补算近 31 天的 OpenAI、Custom、其他与未知来源。可关闭分类。",
-  "hooks": "./hooks/hooks.json",
+  "version": "0.10.0",
+  "description": "Windows 版 Codex，支持 Plus 和 Pro。本人确认一次后由 Windows 任务计划程序运行，无需打开对话。团队安装提交登录邮箱，管理员批准后首次采集，以后每天错峰。最多 90 条官方日用量，近 31 天同账号本机按 OpenAI、Custom、其他和未知来源分类。可暂停或关闭分类。普通安装仅本机统计。",
   "interface": {
     "displayName": "团队用量统计",
-    "shortDescription": "默认本机统计，可选择接入团队看板"
+    "shortDescription": "绑定后采集一次，此后每天错峰，无需 Hook"
   }
 }

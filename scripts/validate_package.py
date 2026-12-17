@@ -83,17 +83,10 @@ def marketplace_check():
 
 def reporter_check():
     manifest = json.loads((REPORTER / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
-    require(manifest.get("hooks") == "./hooks/hooks.json", "unexpected hook location")
-    config = json.loads((REPORTER / "hooks/hooks.json").read_text(encoding="utf-8"))
-    require(set(config["hooks"]) == {"SessionStart", "Stop"}, "unexpected usage hooks")
-    for groups in config["hooks"].values():
-        group, = groups
-        hook, = group["hooks"]
-        require(hook.get("type") == "command" and hook.get("async") is True, "expected async command")
-        require("PLUGIN_ROOT" in hook["command"] and "run.cmd" in hook["command"], "unexpected hook entry")
+    require("hooks" not in manifest and not (REPORTER / "hooks/hooks.json").exists(), "reporter must be hook-free")
     paths = sorted(file.relative_to(REPORTER).as_posix() for file in REPORTER.rglob("*") if file.is_file())
-    expected = [".codex-plugin/plugin.json", "cadence.ps1", "collect.ps1", "delivery.ps1", "hooks/hooks.json", "local.mjs",
-                "menu.ps1", "outbox.mjs", "report.ps1", "run.cmd", "usage.cmd"]
+    expected = [".codex-plugin/plugin.json", "cadence.ps1", "collect.ps1", "delivery.ps1", "dispatch.ps1", "local.mjs",
+                "menu.ps1", "outbox.mjs", "report.ps1", "schedule.ps1", "usage.cmd"]
     require(paths == expected, "unexpected member package contents")
     digest = "\n".join(f"{name} {hashlib.sha256((REPORTER / name).read_bytes()).hexdigest()}" for name in paths)
     installer = (ROOT / "scripts/install-usage-reporter.ps1").read_text(encoding="utf-8")

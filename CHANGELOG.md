@@ -1,5 +1,12 @@
 # Changelog
 
+## Usage Reporter 0.10.0
+
+- Remove both chat hooks. Ask the member to confirm a visible, limited Windows task once. Pause revokes the permission and removes that task.
+- Sample on first binding and once a day thereafter, with a per-device slot and daily jitter. Reboots, late logins and retries share the encrypted day marker.
+- Match local log headers to the signed-in account and workspace without an active thread. Preserve the enrollment, queue, daily read and source preferences across removal and reinstallation.
+- `-Uninstall` revokes this installation’s permission and removes only its verified task and plugin. Other plugins and team data are retained.
+
 ## Usage Reporter 0.8.0
 
 - Keep existing team approval, enrollment, pause and identity preferences. Verify the package and make a Windows user-protected recovery snapshot before upgrading.

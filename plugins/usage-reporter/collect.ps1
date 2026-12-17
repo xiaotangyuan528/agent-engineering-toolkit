@@ -24,6 +24,14 @@ function Get-MeterDays($Usage) {
     }
     foreach ($d in ($days.Keys | Sort-Object | Select-Object -Last 90)) { @{d=$d;n=$days[$d]} }
 }
+# The same tuple is used by account-scoped rollout headers. Never persist raw IDs.
+function Get-MeterAccountPin($result){
+    $userId=$result.userId
+    $accountId=$result.workspaceRouting.chatgptAccountId
+    if($userId -isnot [string] -or $accountId -isnot [string] -or
+       [string]::IsNullOrWhiteSpace($userId) -or [string]::IsNullOrWhiteSpace($accountId)){return ''}
+    return Hash-Value (ConvertTo-Json -InputObject @($userId,$accountId) -Compress)
+}
 $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
 if (!$package) { throw 'Codex desktop package not found' }
 $process = New-Object System.Diagnostics.Process
@@ -53,24 +61,18 @@ function Invoke-CodexRead($number, $method, $parameters) {
 try {
     $started = $process.Start()
     $process.BeginErrorReadLine()
-    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.9.1'};capabilities=@{experimentalApi=$true}}
+    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.10.0'};capabilities=@{experimentalApi=$true}}
     $process.StandardInput.WriteLine('{"method":"initialized"}')
-    # Each hook runs independently. Wait for both decisions before accessing usage.
-    $listed = Invoke-CodexRead 6 'hooks/list' @{}
-    $hooks = @($listed.data[0].hooks | Where-Object { $_.pluginId -ceq 'usage-reporter@agent-engineering-toolkit' })
-    $approvedHooks = $hooks.Count -eq 2 -and
-        @($hooks | Where-Object { !$_.enabled -or $_.trustStatus -cne 'trusted' }).Count -eq 0 -and
-        $hooks.eventName -ccontains 'sessionStart' -and $hooks.eventName -ccontains 'stop'
-    if (!$approvedHooks) { return }
     $account = Invoke-CodexRead 2 'account/read' @{refreshToken=$false}
     if (!$account.account) { throw 'Sign in to Codex first' }
 
+    $accountPin=Get-MeterAccountPin $account
     $rawPlan = $account.account.planType
     $plan = Get-MeterPlan $rawPlan
     $email = $account.account.email
     if (!$email) {throw 'Unsupported account'}
     if ($IdentityOnly) { return }
-    $readSkip=Start-MeterDailyRead $email
+    $readSkip=Start-MeterDailyRead $email $accountPin
     if ($readSkip) { return }
     $officialFailed=$false
     try {
@@ -84,8 +86,9 @@ try {
         $number=(Invoke-CodexRead 4 'account/rateLimits/read' @{}).rateLimits.primary.usedPercent
         if(($number -is [int] -or $number -is [long]) -and $number -ge 0 -and $number -le 100){$pct=$number}
     } catch {}
-    $again=(Invoke-CodexRead 5 'account/read' @{refreshToken=$false}).account
-    if ($again.email -ne $email -or $again.planType -cne $rawPlan) {throw 'Account changed'}
+    $again=Invoke-CodexRead 5 'account/read' @{refreshToken=$false}
+    if ($again.account.email -ne $email -or $again.account.planType -cne $rawPlan -or
+        (Get-MeterAccountPin $again) -cne $accountPin) {throw 'Account changed'}
     $snapshot=@{days=$days;plan=$plan;p=$pct;t=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}
 } finally {
     if ($started -and !$process.HasExited) {

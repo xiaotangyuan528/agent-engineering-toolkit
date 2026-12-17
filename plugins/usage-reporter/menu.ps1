@@ -2,6 +2,11 @@
 $ErrorActionPreference='Stop'
 $report=Join-Path $PSScriptRoot 'report.ps1'
 $folder=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
+$setup=Join-Path $folder 'consent.bin'
+$stop=Join-Path $folder 'paused'
+if(!(Test-Path -LiteralPath $setup) -and !(Test-Path -LiteralPath $stop)){
+    & $report setup
+}
 $labels=@{
     'team-pending'='已提交登录邮箱，等待管理员审批'; 'team-retry'='申请或查询暂时失败，将自动重试'
     'team-paused'='管理员暂停了该成员'; 'team-conflict'='申请重复或队列已满，请联系管理员'
@@ -9,8 +14,8 @@ $labels=@{
     'team-revoked'='设备已停用'; 'team-cancelled'='已撤回申请'; 'team-invalid'='链接已关闭或设备已移除'
     'partial'='仅上报可核实的部分本机用量，另有记录未纳入'; 'empty'='已检查，暂未读到可用的本机日记录'
     'scheduled'='等待当天的错峰采集时间'
-    'delivered'='待传记录已送达';'local-only'='仅在本机统计'; 'sent'='团队已接收'; 'bound'='已绑定，等待下次会话上报'
-    'checking'='正在更新'; 'waiting-for-hooks'='请在 Codex 设置中审核两项 Hook'
+    'delivered'='待传记录已送达';'local-only'='仅在本机统计'; 'sent'='团队已接收'; 'bound'='已绑定，等待采集'
+    'checking'='正在更新'; 'waiting-for-consent'='待本人确认，按 4 启用 Windows 定时采集'
     'account-changed'='账号已变化，暂停上报'; 'read-failed'='暂时无法读取用量，请检查登录状态'
     'official-error'='官方记录暂不可用'; 'binding-failed'='请核对设备绑定'
     'pending'='上报待重试'; 'unverified'='本机用量归属未核实'; 'unavailable'='暂无可用记录'
@@ -40,11 +45,11 @@ while($true){
     if(Test-Path -LiteralPath $stateFile){
         $info=Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
         Write-Host "  $($labels[$info.status])    $($info.time)"
-        if($info.status -eq 'unverified'){Write-Host '  请使用工作账号新建对话，旧对话可能属于其他账号。'}
+        if($info.status -eq 'unverified'){Write-Host '  请核对当前工作账号，未核实的本机记录不会纳入。'}
         if($info.status -eq 'local-error'){Write-Host '  请检查 Codex 桌面运行环境和会话目录是否可读。'}
         if($info.nextSample){
             $next=[DateTimeOffset]::FromUnixTimeSeconds([long]$info.nextSample).ToOffset([TimeSpan]::FromHours(8))
-            Write-Host "  每日错峰采集 · 下次最早 $($next.ToString('yyyy-MM-dd HH:mm:ss'))（北京时间），等有效会话触发。"
+            Write-Host "  每日错峰采集 · 下次最早 $($next.ToString('yyyy-MM-dd HH:mm:ss'))（北京时间），Windows 计划任务另随机延迟最多 15 分钟。"
         }
         if($info.queue.count){
             $q=$info.queue
@@ -60,22 +65,22 @@ while($true){
             Write-Host '  日期按官方记录显示，缺失的日期不计入合计。团队看板另按换绑日期筛选。'
             if($null -ne $v.windowUsedPct){Write-Host "  主窗口上次采样已用 $($v.windowUsedPct)%"}
         }
-    }else{Write-Host '  请审核 SessionStart 和 Stop，然后新开一次 Codex 会话。'}
+    }else{Write-Host '  暂无采集记录。按 4 可确认并启用。'}
     if(Test-Path -LiteralPath (Join-Path $folder 'paused')){Write-Host '  当前已暂停' -ForegroundColor Yellow}
     if(Test-Path -LiteralPath (Join-Path $folder 'device.bin')){
         Write-Host '  已绑定团队 · 团队默认上报每日来源分组，选 1 可核对状态，选 9 可关闭'
     }elseif(Test-Path -LiteralPath (Join-Path $folder 'team.bin')){
-        Write-Host '  已选团队安装。审核两项 Hook 后提交登录邮箱，审批通过前不上传用量。默认补算全来源，选 9 可提前关闭。'
+        Write-Host '  已选团队安装。本人确认定时采集后提交登录邮箱，审批通过前不上传用量。默认补算全来源，选 9 可提前关闭。'
     }else{Write-Host '  未绑定，仅保存在本机。'}
-    Write-Host '  1 刷新状态    2 手动绑定（旧方式）    3 暂停    4 恢复'
+    Write-Host '  1 查看状态或检查审批    2 手动绑定（旧方式）    3 暂停并移除任务    4 启用或恢复'
     Write-Host '  5 开启脱敏识别    6 关闭识别    7 撤回申请或清除本机绑定和缓存'
     Write-Host '  8 重新开启全来源或补传    9 关闭来源分组    0 退出'
     $choice=Read-Host '选择操作'
     if($choice -eq '0'){break}
     try{
         switch($choice){
-            '1' {& $report status}
-            '2' {& $report bind}
+            '1' {if(Test-Path -LiteralPath (Join-Path $folder 'team.bin')){& $report check}; & $report status}
+            '2' {& $report bind; if(Test-Path -LiteralPath (Join-Path $folder 'device.bin')){& $report check}}
             '3' {& $report pause}
             '4' {& $report resume}
             '5' {& $report identify}

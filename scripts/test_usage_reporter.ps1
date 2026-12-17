@@ -15,7 +15,24 @@ try{
     Copy-Item -LiteralPath "$plugin\delivery.ps1" -Destination $homeDir
     $clockSource=Get-Content -Raw -LiteralPath "$plugin\cadence.ps1"
     $clockSource=$clockSource.Replace('return [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8))','return $mock.clock')
-    $clockSource.Replace('Start-Sleep -Milliseconds ([Security.Cryptography.RandomNumberGenerator]::GetInt32(15001))','$mock.delays++') | Set-Content -LiteralPath "$homeDir\cadence.ps1"
+    $clockSource | Set-Content -LiteralPath "$homeDir\cadence.ps1"
+    # Exercise the actual encrypted grant scope, without accessing Task Scheduler.
+    $lib=Get-Content -Raw -LiteralPath "$plugin\schedule.ps1"
+    $lib=$lib.Substring($lib.IndexOf('function Get-MeterConsentScope'),$lib.IndexOf('function Get-MeterTaskOwner')-$lib.IndexOf('function Get-MeterConsentScope'))
+    $lib+=@'
+function Get-MeterBundleHash { return $mock.bundle }
+function Enable-MeterSchedule {
+    if(!$mock.grant){return $false}
+    Save-Secret @{v=1;seed=('e'*64);scope=(Get-MeterConsentScope);bundle=$mock.bundle} $permitFile
+    [IO.File]::Delete($paused)
+    return $true
+}
+function Disable-MeterSchedule {
+    [IO.File]::WriteAllText($paused,'paused')
+    [IO.File]::Delete($permitFile)
+}
+'@
+    Set-Content -LiteralPath "$homeDir\schedule.ps1" -Value $lib
     # Freeze only this fixture's clock, so the exercise survives the 90-day TTL.
     (Get-Content -Raw -LiteralPath "$plugin\outbox.mjs").Replace('const now=Date.now()','const now=1796256005000')|Set-Content "$homeDir\outbox.mjs"
     $app="$homeDir\report.ps1"
@@ -37,7 +54,7 @@ try{
     $oldDevice=Join-Path $previous 'device.bin'
     [IO.File]::WriteAllText($oldDevice,'test fixture')
     & $app run
-    Assert-True (!(Test-Path -LiteralPath $data) -and [IO.File]::ReadAllText($oldDevice) -ceq 'test fixture') 'background hook leaves migration destination free'
+    Assert-True (!(Test-Path -LiteralPath $data) -and [IO.File]::ReadAllText($oldDevice) -ceq 'test fixture') 'scheduled run leaves migration destination free'
     [IO.File]::Delete($oldDevice)
     [IO.Directory]::Delete($previous,$false)
     $collector=Get-Content -Raw -LiteralPath "$plugin\collect.ps1"
@@ -55,12 +72,12 @@ try{
         try{$null=Get-MeterDays @{dailyUsageBuckets=@($zero,$bad)}}catch{$refused=$true}
         Assert-True $refused 'invalid official series cannot poison pending uploads'
     }
-    $guard=$collector.Substring($collector.IndexOf('    $hooks = '),$collector.IndexOf('    $account = ')-$collector.IndexOf('    $hooks = '))
+    function Hash-Value([string]$s){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).ToLowerInvariant()}
+    $pair=@{userId='member';workspaceRouting=@{chatgptAccountId='workspace'}}
+    Assert-True ((Get-MeterAccountPin $pair) -ceq (Hash-Value '["member","workspace"]')) 'Codex account/read pin matches the exact rollout header tuple'
+    Assert-True (!(Get-MeterAccountPin @{userId='member'})) 'incomplete account identity cannot create a local pin'
     $sampleCollector=@'
-$listed=@{data=@(@{hooks=$probeHooks})}
-'@
-    $sampleCollector+=[Environment]::NewLine+$guard
-    $sampleCollector+=@'
+$accountPin=$mock.pin
 $email=$testMail
 $plan='plus'
 if($IdentityOnly){$mock.identity++;return}
@@ -75,10 +92,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
 '@
     Set-Content -LiteralPath "$homeDir\collect.ps1" -Value $sampleCollector
     $sampleTokens=123
-    $probeHooks=@(
-        @{pluginId='usage-reporter@agent-engineering-toolkit';enabled=$true;eventName='sessionStart';trustStatus='untrusted'}
-        @{pluginId='usage-reporter@agent-engineering-toolkit';enabled=$true;eventName='stop';trustStatus='untrusted'}
-    )
+
     $testMail='demo@example.invalid'
     $testDay='2026-12-01'
     $mock=@{clock=[DateTimeOffset]::Parse('2026-12-03T18:00:00+08:00');fail=$false;calls=0;reads=0;identity=0;delays=0;consent=$false;messages=@()}
@@ -102,15 +116,16 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     }
     & $app
     Assert-True ($mock.reads -eq 0 -and $mock.calls -eq 0) 'no collection before review'
-    $probeHooks[0].trustStatus='trusted'
-    & $app
-    Assert-True ($mock.reads -eq 0) 'one approval is insufficient'
-    $probeHooks[1].trustStatus='trusted'
-    $probeHooks[1].enabled=$false
-    & $app
-    Assert-True ($mock.reads -eq 0) 'disabled hook blocks collection'
-    $probeHooks[1].enabled=$true
-    & $app
+    & $app setup
+    Assert-True ($mock.reads -eq 0 -and !(Test-Path "$data\consent.bin")) 'declining setup leaves no grant'
+    $mock.grant=$true
+    $mock.bundle='test-build'
+    $mock.pin='test'
+    & $app setup
+    $mock.bundle='changed'
+    & $app run
+    Assert-True ($mock.reads -eq 1 -and $mock.identity -eq 0) 'modified code cannot reuse a prior grant'
+    $mock.bundle='test-build'
     $current=Get-Content -Raw -LiteralPath "$data\state.json"|ConvertFrom-Json
     Assert-True ($mock.calls -eq 0 -and $mock.reads -eq 1 -and $current.status -eq 'local-only') 'no upload by default'
     Assert-True ($null -eq $current.official.today -and $current.official.monthKnown -eq 123 -and $current.official.reportedDays -eq 1) 'known month total, missing today stays null'
@@ -151,8 +166,8 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app pause
     & $app
     Assert-True ($mock.calls -eq $total) 'pause'
-    & $app resume
     $testMail='other@example.invalid'
+    & $app resume
     & $app
     Assert-True ($mock.calls -eq $total -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq 'account-changed') 'account switch'
     $testMail='demo@example.invalid'
@@ -186,29 +201,21 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app
     $sent=$mock.messages[-1]|ConvertFrom-Json
     Assert-True ($sent.local.Count -eq 1 -and $sent.local[0].n -eq 30) 'cutover date included in local totals'
-    # An existing unverified replacement can retry once on its next chat.
-    # The earlier device pin and the raw session name must never be uploaded.
+    # An ambient conversation must never establish the identity for a scheduled read.
     $enrollment.PSObject.Properties.Remove('pin')
     [IO.File]::WriteAllText("$data\device.bin",((ConvertTo-SecureString ($enrollment|ConvertTo-Json -Compress) -AsPlainText -Force)|ConvertFrom-SecureString))
     $env:CODEX_THREAD_ID='old-session'
+    $mock.pin='a'*64
     $beforeMismatch=$mock.reads
-    Set-Content "$homeDir\local.mjs" 'console.log(JSON.stringify({foreign:true,state:"unverified",local:[]}))'
-    Reset-TestSample
-    & $app
     $calls=$mock.calls
+    Reset-TestSample
+    & $app run -Scheduled
     $pendingState=Get-Content "$data\state.json" -Raw|ConvertFrom-Json
-    Assert-True ($pendingState.status -eq 'unverified' -and $pendingState.next -gt $mock.clock.ToUnixTimeSeconds() -and $pendingState.probe -cmatch '^[a-f0-9]{64}$') 'remember a private probe after an unverified session'
-    & $app
-    Assert-True ($calls -eq $mock.calls -and $mock.reads -eq $beforeMismatch) 'same unverified chat remains throttled without spending the daily read'
-    $env:CODEX_THREAD_ID='new-session'
-    & $app pause
-    & $app
-    Assert-True ($calls -eq $mock.calls) 'paused devices never probe a new chat'
-    & $app resume
-    Set-Content "$homeDir\local.mjs" $originalScanner.Replace('2026-12-01','2026-12-02')
-    & $app
+    Assert-True ($pendingState.status -eq 'unverified' -and $mock.reads -eq $beforeMismatch -and $mock.calls -eq $calls) 'old account pin blocked before official read'
+    $mock.pin='test'
+    Invoke-DueRetry
     $after=Get-Content -LiteralPath "$data\state.json" -Raw|ConvertFrom-Json
-    Assert-True ($mock.calls -eq $calls+1 -and $after.status -eq 'sent' -and !$after.probe) 'a new chat can verify the replacement during cooldown'
+    Assert-True ($mock.calls -eq $calls+1 -and $after.status -eq 'sent' -and !$after.probe) 'trusted account verified without a new chat'
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).coveredFrom -eq '2026-12-02' -and ($mock.messages -join '') -notmatch 'old-session|new-session|probe|previousPin') 'date scope only, never a session name or fingerprint'
     $env:CODEX_THREAD_ID='another-session'
     & $app
@@ -226,6 +233,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True (!(Test-Path "$data\device.bin")) 'forget'
     $mock.replacement=$true
     $testMail='demo@example.invalid'
+    & $app resume
     & $app bind
     $fresh=([Net.NetworkCredential]::new('',(Get-Content -LiteralPath "$data\device.bin" -Raw|ConvertTo-SecureString)).Password)|ConvertFrom-Json
     Assert-True ($fresh.boundAt -gt 0 -and !$fresh.pin) 'server-designated replacement starts without a verified session'
@@ -277,18 +285,11 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $digest=(Get-FileHash "$data\team.bin").Hash
     & $app prepare -TeamLink $mockLink
     Assert-True ($digest -eq (Get-FileHash "$data\team.bin").Hash -and $mock.requests.Count -eq 0 -and $mock.reads -eq $before) 'private configuration only, no account access or upload during setup'
-    $probeHooks[0].trustStatus='untrusted'
-    $probeHooks[1].trustStatus='untrusted'
     & $app run
-    $probeHooks[0].trustStatus='trusted'
-    & $app run
-    $probeHooks[1].trustStatus='trusted'
-    $probeHooks[0].enabled=$false
-    & $app run
-    Assert-True ($mock.requests.Count -eq 0 -and $mock.reads -eq $before -and (Get-Label) -eq 'waiting-for-hooks') 'team request requires both enabled and trusted hooks'
-    $probeHooks[0].enabled=$true
+    & $app run -Scheduled
+    Assert-True ($mock.requests.Count -eq 0 -and $mock.reads -eq $before -and (Get-Label) -eq 'waiting-for-consent') 'team request requires a current grant for this installation'
     $mock.fail=$true
-    & $app run
+    & $app setup
     Assert-True ((Get-Label) -eq 'team-retry' -and $mock.outbound.Count -eq 0) 'lost response cannot trigger usage upload'
     $mock.fail=$false
     Invoke-TestEvent
@@ -299,8 +300,8 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app pause
     Invoke-TestEvent
     Assert-True ($mock.requests.Count -eq 2) 'pause stops application polling'
-    & $app resume
     $testMail='other@example.invalid'
+    & $app resume
     Invoke-TestEvent
     Assert-True ($mock.requests.Count -eq 2 -and (Get-Label) -eq 'account-changed') 'account switch blocks polling'
     $testMail='demo@example.invalid'
@@ -313,7 +314,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app forget
     $mock.decision='pending'
     & $app prepare -TeamLink $mockLink
-    & $app run
+    & $app setup
     & $app ungroup
     $pendingSetting=([Net.NetworkCredential]::new('',(Get-Content "$data\team.bin" -Raw|ConvertTo-SecureString)).Password)|ConvertFrom-Json
     Assert-True ($pendingSetting.noSources -eq $true) 'a member can disable grouping before team approval'
@@ -322,13 +323,13 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ($mock.requests[-1].raw -ceq '{"action":"cancel"}' -and !(Test-Path "$data\team.bin")) 'withdraw request on forget'
     $mock.code=409
     & $app prepare -TeamLink $mockLink
-    & $app run
+    & $app setup
     Assert-True ((Get-Label) -eq 'team-conflict' -and !(Test-Path "$data\device.bin")) 'duplicate blocked'
     & $app forget
     $mock.code=200
     $mock.decision='pending'
     & $app prepare -TeamLink $mockLink
-    & $app run
+    & $app setup
     $issued=$mock.requests[-1]
     $mock.decision='approved'
     $mock.destination='https://wrong.example.workers.dev'
@@ -342,7 +343,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ((Test-Path "$data\device.bin") -and !(Test-Path "$data\team.bin") -and (Get-Label) -eq 'sent' -and $mock.outbound.Count -eq 1) 'first report follows approval automatically'
     $first=$mock.outbound[0]
     Assert-True ($first.raw -notmatch 'demo@|email|binding|proof' -and $first.obj.days.Count -eq 1 -and (Get-TestDigest ($first.proof.Substring(7))) -eq $issued.obj.device -and $first.proof -ne $issued.proof) 'separate device key matches digest and usage excludes email'
-    Assert-True ($first.obj.parser -eq 2 -and $first.obj.sourceSince -lt $first.obj.groupSince -and $first.obj.local[0].b[0][1] -ceq 'C') 'full source history defaults on after both hooks and team approval, with no extra menu confirmation'
+    Assert-True ($first.obj.parser -eq 2 -and $first.obj.sourceSince -lt $first.obj.groupSince -and $first.obj.local[0].b[0][1] -ceq 'C') 'full source history defaults on after one grant and team approval, with no extra menu confirmation'
     $expectedStart=([DateTimeOffset]::FromUnixTimeMilliseconds([long]$first.obj.sourceSince)).ToOffset([TimeSpan]::FromHours(8))
     Assert-True ($expectedStart.ToString('yyyy-MM-dd HH:mm') -ceq '2026-11-03 00:00') 'automatic backfill starts at Shanghai midnight, 31 calendar days inclusive'
     & $app ungroup
@@ -459,7 +460,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         $encrypted=Get-Content -LiteralPath "$data\cadence.bin" -Raw|ConvertTo-SecureString
         return [Net.NetworkCredential]::new('',$encrypted).Password|ConvertFrom-Json
     }
-    # A completed day's gate survives repeated hooks, a restart, a lost
+    # A completed day's gate survives repeated launches, a restart, a lost
     # display cache and a member pause. The actual schedule is encrypted.
     $current=Read-TestDay
     $reads=$mock.reads
@@ -471,7 +472,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app pause
     & $app resume
     & $app run
-    Assert-True ($reads -eq $mock.reads -and $delayBefore -eq $mock.delays -and $identityBefore -eq $mock.identity) 'reboot, duplicate Stop, lost display cache and resume do not repeat a daily read'
+    Assert-True ($reads -eq $mock.reads -and $delayBefore -eq $mock.delays -and $identityBefore -eq $mock.identity) 'reboot, duplicate launches, lost display cache and resume do not repeat a daily read'
     $slot=[DateTimeOffset]::FromUnixTimeSeconds($current.next).ToOffset([TimeSpan]::FromHours(8))
     Assert-True ($slot.Day -eq 4 -and $slot.Hour -ge 9 -and $slot.Hour -lt 16) 'next daily slot is a Beijing daytime second'
     $mock.clock=$slot.AddSeconds(-1)
@@ -480,7 +481,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock.clock=$slot
     & $app run
     & $app run
-    Assert-True ($mock.reads -eq $reads+1 -and $mock.delays -eq $delayBefore+1) 'one new read and one async jitter at the scheduled second'
+    Assert-True ($mock.reads -eq $reads+1) 'one new read at or after scheduled time'
     $reads=$mock.reads
     $mock.clock=[DateTimeOffset]::Parse('2026-12-07T08:00:00+08:00')
     & $app run
@@ -507,7 +508,8 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $reads=$mock.reads
     & $app run
     & $app run
-    Assert-True ((Get-Label) -eq 'scheduled' -and !$((Read-TestDay).day) -and $mock.reads -eq $reads) 'even first installs are spread across the workday'
+    Assert-True ((Read-TestDay).day -eq '2026-12-03' -and $mock.reads -eq $reads+1) 'immediate first sample before normal slot, no repeat'
+    $reads=$mock.reads
     # Simulate 0.9.0 having read official usage but the chat was ineligible.
     Reset-TestSample
     $env:CODEX_THREAD_ID='verified-return'
@@ -526,7 +528,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     try{
         $before=$mock.v3.checks
         & $app run
-        Assert-True ($mock.v3.checks -eq $before) 'a concurrent hook exits silently'
+        Assert-True ($mock.v3.checks -eq $before) 'a concurrent task exits silently'
     }finally{$busy.Dispose()}
     & $app forget
     Assert-True (!(Test-Path "$data\outbox-v1.sqlite") -and !(Test-Path "$data\cadence.bin")) 'explicit forget clears the isolated queue and schedule'
