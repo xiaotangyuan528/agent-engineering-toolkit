@@ -4,6 +4,7 @@ import sys
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from build import NAMES, ROOT
 
@@ -18,7 +19,18 @@ subprocess.run([cli, "plugin", "marketplace", "add", str(ROOT)], check=True)
 subprocess.run([cli, "plugin", "add", plugin_id, "--json"], check=True)
 print("PASS Codex Marketplace and plugin install")
 reporter_id = "usage-reporter@agent-engineering-toolkit"
-subprocess.run([cli, "plugin", "add", reporter_id, "--json"], check=True)
+reporter = json.loads(subprocess.check_output([cli, "plugin", "add", reporter_id, "--json"], encoding="utf-8"))
+source = ROOT / "plugins/usage-reporter"
+manifest = json.loads((source / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+if reporter["pluginId"] != reporter_id or reporter["version"] != manifest["version"]:
+    raise SystemExit("FAIL wrong reporter package or version")
+installed = Path(reporter["installedPath"])
+for entry in source.rglob("*"):
+    if entry.is_file() and (installed / entry.relative_to(source)).read_bytes() != entry.read_bytes():
+        raise SystemExit(f"FAIL installed reporter file mismatch {entry.name}")
+if (installed / "hooks/hooks.json").exists() or "hooks" in manifest:
+    raise SystemExit("FAIL reporter package contains hooks")
+print("PASS installed reporter version and files match the hook-free package")
 if sys.platform == "win32":
     subprocess.run(["pwsh", "-NoProfile", "-File", str(ROOT / "scripts/test_usage_reporter.ps1")], check=True)
 process = subprocess.Popen([cli, "app-server"], stdin=subprocess.PIPE,
@@ -41,13 +53,10 @@ try:
     if seen != set(NAMES):
         raise SystemExit(f"FAIL plugin skill discovery: {sorted(seen)}")
     print("PASS Codex discovered both installed plugin skills")
-    hooks = call(3, "hooks/list", {})["data"][0]["hooks"]
-    reporter_hooks = [h for h in hooks if h.get("pluginId") == reporter_id]
-    if len(reporter_hooks) != 2 or {h["eventName"] for h in reporter_hooks} != {"sessionStart", "stop"}:
-        raise SystemExit("FAIL unexpected reporter hooks")
-    if any(h.get("trustStatus") != "untrusted" for h in reporter_hooks):
-        raise SystemExit("FAIL reviewer consent was not required")
-    print("PASS both usage hooks await member approval")
+    scopes = call(3, "hooks/list", {})["data"]
+    if not scopes or any(h.get("pluginId") == reporter_id for scope in scopes for h in scope["hooks"]):
+        raise SystemExit("FAIL expected no hooks from the installed usage reporter")
+    print("PASS Codex confirms the usage reporter registers no hooks")
 finally:
     process.terminate()
     process.wait(timeout=10)
