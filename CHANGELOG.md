@@ -1,5 +1,13 @@
 # Changelog
 
+## Usage Reporter 0.8.0
+
+- Keep existing team approval, enrollment, pause and identity preferences. Verify the package and make a Windows user-protected recovery snapshot before upgrading.
+- Persist encrypted pending snapshots outside the plugin cache. Preserve historical observations across restarts and migrate the old buffer once. Report held batches and capacity warnings in the local menu.
+- Negotiate v3 during the pilot. Submit whole-day changes, verify committed receipts, reuse the same bytes after an upgrade and honor server backoff. Continue using v2 on nonparticipating devices.
+- Add optional source evidence for verified usage after a separate local consent. The default is off. Use menu 8 to enable and 9 to disable it.
+- Both asynchronous hooks still require review by the member. No background scheduler or executable code downloads were added.
+
 ## Usage Reporter 0.7.1
 
 - Keep the v2 daily reporting contract. Server-side changes to totals or quota displays do not require a plugin update.

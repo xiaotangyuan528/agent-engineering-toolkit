@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.7.1'
-$bundleSha = '2470a844012c95f41aa54cf216bcd42d1816ca841a06da140c0779fc3a17ceca'
+$version = '0.8.0'
+$bundleSha = '953c4ff4dfd6b12046da4b142e196466418225692464ab56918c2ae47b3140ac'
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
@@ -20,11 +20,13 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
         ($MigrateLegacy -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin') -PathType Leaf))
     if ($bound) {
         Write-Output '已检测到团队绑定。仅校验和升级插件，保留原设备、待传统计和暂停状态，不申请新团队。'
-    } elseif (Test-Path -LiteralPath (Join-Path $storage 'pending.json')) {
+    } elseif ((Test-Path -LiteralPath (Join-Path $storage 'pending.json')) -or
+        (Test-Path -LiteralPath (Join-Path $storage 'enroll.bin')) -or
+        (Test-Path -LiteralPath (Join-Path $storage 'outbox-v1.sqlite'))) {
         throw 'An upload without a corresponding device was found. Review local settings before joining.'
     } else {
         Write-Output "已选择团队安装。本人审核 SessionStart 和 Stop 后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
-        Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。'
+        Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。来源分组默认关闭。'
     }
 }
 $codex = (Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -42,7 +44,7 @@ function Read-CodexPluginData([string[]]$Arguments) {
 }
 
 function Test-ReporterBundle([string]$Root) {
-    $expected = @('.codex-plugin/plugin.json','collect.ps1','hooks/hooks.json','local.mjs','menu.ps1','report.ps1','run.cmd','usage.cmd')
+    $expected = @('.codex-plugin/plugin.json','collect.ps1','delivery.ps1','hooks/hooks.json','local.mjs','menu.ps1','outbox.mjs','report.ps1','run.cmd','usage.cmd')
     $folder = Get-Item -LiteralPath $Root -Force
     if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid plugin root.' }
     $entries = @(Get-ChildItem -Force -LiteralPath $Root -Recurse)
@@ -60,9 +62,113 @@ function Test-ReporterBundle([string]$Root) {
     }
 }
 
+function Test-MeterRuntime {
+    $runtime = Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' | Sort-Object Version -Descending |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.InstallLocation 'dependencies\native\powershell\pwsh.exe') } | Select-Object -First 1
+    if (!$runtime) { throw 'Update or reopen Codex desktop before installing. No runtime was downloaded.' }
+    $node = Join-Path $runtime.InstallLocation 'dependencies\node\bin\node.exe'
+    $check = @'
+import {DatabaseSync,backup} from 'node:sqlite'
+import {createZstdDecompress,gzipSync,gunzipSync} from 'node:zlib'
+if(+process.versions.node.split('.')[0]<24||typeof backup!=='function'||typeof createZstdDecompress!=='function'||gunzipSync(gzipSync('ok')).toString()!=='ok')process.exit(1)
+const db=new DatabaseSync(':memory:')
+db.exec('BEGIN IMMEDIATE; CREATE TABLE probe(ok INTEGER); ROLLBACK')
+db.close()
+'@
+    if (!(Test-Path -LiteralPath $node -PathType Leaf)) { throw 'The Codex runtime is missing Node.js.' }
+    $check | & $node --input-type=module - 2>$null
+    if ($LASTEXITCODE) { throw 'Codex desktop needs Node 24, SQLite and compression support. Existing data was left in place.' }
+    return $node
+}
+function Assert-MeterSource($Info) {
+    $origin = $Info.marketplaceSource
+    if ($origin.sourceType -ceq 'git' -and $origin.source -cin @($repository,$repository.Substring(0,$repository.Length-4),'xiaotangyuan528/agent-engineering-toolkit')) { return }
+    if ($origin.sourceType -ceq 'local' -and $origin.source -and $Info.source.path) {
+        # A local catalog is accepted only at the declared path, with all bytes pinned.
+        $root = [IO.Path]::GetFullPath($origin.source).Replace('\\?\','')
+        $actual = [IO.Path]::GetFullPath($Info.source.path).Replace('\\?\','')
+        if ($actual -ieq (Join-Path $root 'plugins\usage-reporter')) { return }
+    }
+    throw 'Unexpected marketplace source. No repository was replaced.'
+}
+function Write-UpgradeFile([string]$Path,[byte[]]$Data) {
+    $file = [IO.File]::Open("$Path.tmp",'Create','Write','None')
+    try { $file.Write($Data,0,$Data.Length); $file.Flush($true) } finally { $file.Dispose() }
+    [IO.File]::Move("$Path.tmp",$Path,$true)
+}
+function Write-UpgradeStep([string]$Step) {
+    $progressRecord.stage = $Step
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($progressRecord | ConvertTo-Json -Compress))
+    Write-UpgradeFile (Join-Path $recovery 'upgrade.json') $bytes
+}
+function Save-MeterRecovery([string]$Source,[string]$OldVersion) {
+    # All writers, including the legacy hook, share the caller's gate.
+    $items = @(Get-ChildItem -LiteralPath $Source -File -Force | Where-Object {
+        $_.Name -cmatch '^(?:device\.bin|state\.json|pending\.json|paused|team\.bin|enroll\.bin|staging-[a-f0-9]{32}\.bin)(?:\.tmp)?$'
+    })
+    $queue = Join-Path $Source 'outbox-v1.sqlite'
+    $hasDb = Test-Path -LiteralPath $queue -PathType Leaf
+    if (!$items.Count -and !$hasDb) { return }
+    [void][IO.Directory]::CreateDirectory($recovery)
+    Assert-MeterDirectory $recovery
+    $size = (Get-ChildItem -LiteralPath $Source -File -Force | Measure-Object Length -Sum).Sum
+    $disk = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Source))
+    if ($disk.AvailableFreeSpace -lt (4MB + 4 * $size)) { throw 'Not enough space for a verified upgrade backup.' }
+    $inventory = [ordered]@{}
+    foreach ($item in $items) {
+        $inventory[$item.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($item.FullName))
+    }
+    if ($hasDb) {
+        # SQLite online backup includes committed WAL pages. Never copy a live main file alone.
+        $scratch = Join-Path $recovery ('snapshot-'+[guid]::NewGuid().ToString('N')+'.sqlite')
+        $backup = @'
+import {DatabaseSync,backup} from 'node:sqlite'
+const [, ,source,out]=process.argv
+const live=new DatabaseSync(source,{readOnly:true})
+if(live.prepare('PRAGMA user_version').get().user_version!==1)throw Error('Unknown data version')
+try{await backup(live,out)}finally{live.close()}
+const copy=new DatabaseSync(out)
+try{
+ copy.exec('PRAGMA journal_mode=DELETE')
+ if(copy.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw Error('Backup check failed')
+}finally{copy.close()}
+'@
+        try {
+            $backup | & $node --input-type=module - $queue $scratch 2>$null
+            if ($LASTEXITCODE) { throw 'Newer or damaged outbox. Existing storage and plugin left in place.' }
+            $inventory['outbox-v1.sqlite'] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($scratch))
+        } finally {
+            foreach ($suffix in @('','-shm','-wal','-journal')) { [IO.File]::Delete($scratch+$suffix) }
+        }
+    }
+    $plain = [Text.Encoding]::UTF8.GetBytes(($inventory | ConvertTo-Json -Compress))
+    $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+    $sealed = [Security.Cryptography.ProtectedData]::Protect($plain,$null,$scope)
+    $name = "before-$version.dpapi"
+    $target = Join-Path $recovery $name
+    Write-UpgradeFile $target $sealed
+    $read = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($target),$null,$scope)
+    if (![Security.Cryptography.CryptographicOperations]::FixedTimeEquals($read,$plain)) { throw 'Upgrade backup verification failed.' }
+    $script:progressRecord = @{version=$version;from=$OldVersion;backup=$name;sha256=(Get-FileHash -LiteralPath $target).Hash}
+    Write-UpgradeStep 'backed-up'
+}
+function Assert-MeterDirectory([string]$Path) {
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or
+        @(Get-ChildItem -LiteralPath $Path -Force -Attributes ReparsePoint).Count) { throw 'Check the reporter directory for unexpected links.' }
+}
+
 $legacyName = 'usage-reporter@team-meter'
 $previousFolder = Join-Path $env:LOCALAPPDATA 'TeamCodexReporter'
 $storage = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
+$recovery = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit-Recovery'
+$node = Test-MeterRuntime
+$dataGate = $null
+$progressRecord = $null
+$mutexPath = Join-Path $env:LOCALAPPDATA '.TeamCodexReporterToolkit-upgrade.lock'
+try {
+    $upgradeLock = [IO.FileStream]::new($mutexPath,'OpenOrCreate','ReadWrite','None',4096,'DeleteOnClose')
+} catch { throw 'Another setup is active or the local profile is read-only. Try again later.' }
+try {
 $registeredMarkets = @((Read-CodexPluginData -Arguments @('marketplace','list')).marketplaces)
 $oldMarkets = @($registeredMarkets | Where-Object { $_.name -ceq 'team-meter' })
 $oldPlugins = @()
@@ -107,10 +213,20 @@ if ($retire) {
 # Do not wait for unrelated remote marketplace catalogs to answer.
 $catalog = Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0','0.7.1')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
-if (!$installed.Count -or $installed[0].version -cne $version) {
+$changing = !$installed.Count -or $installed[0].version -cne $version
+if ($installed.Count) { Assert-MeterSource $installed[0] }
+$sourceFolder = if ($retire) { $previousFolder } else { $storage }
+if (Test-Path -LiteralPath $sourceFolder) {
+    Assert-MeterDirectory $sourceFolder
+    if ($changing -or $retire) {
+        try { $dataGate = [IO.File]::Open((Join-Path $sourceFolder 'gate'),'OpenOrCreate','ReadWrite','None') }
+        catch { throw 'A usage hook is running. Keep the current installation and retry shortly.' }
+    }
+}
+if ($changing) {
     $registered = @($registeredMarkets |
         Where-Object { $_.name -ceq $market })
     if (!$registered.Count) {
@@ -142,20 +258,26 @@ if (!$installed.Count -or $installed[0].version -cne $version) {
     if ($found.Count -ne 1) {
         throw 'Register the official agent-engineering-toolkit marketplace or refresh its Git snapshot first.'
     }
+    Assert-MeterSource $found[0]
     Test-ReporterBundle $found[0].source.path
+    if ($dataGate) {
+        $from = if ($retire) { 'team-meter' } elseif ($installed.Count) { $installed[0].version } else { 'existing-storage' }
+        Save-MeterRecovery $sourceFolder $from
+    }
     $installedResult = Read-CodexPluginData -Arguments @('add',$plugin)
     if ($installedResult.pluginId -cne $plugin -or $installedResult.version -cne $version) { throw 'Install result mismatch.' }
 }
 $after = Read-CodexPluginData -Arguments @('list','--marketplace',$market)
 $ready = @($after.installed | Where-Object { $_.pluginId -ceq $plugin -and $_.enabled -and $_.version -ceq $version })
-if ($ready.Count -ne 1) { throw 'Codex has not enabled the expected plugin.' }
+if ($ready.Count -ne 1 -or @($after.installed | Where-Object pluginId -CEQ $plugin).Count -ne 1) { throw 'Codex has not enabled the expected plugin.' }
 $cache = Join-Path $homeDir "plugins\cache\$market\usage-reporter\$version"
 Test-ReporterBundle $cache
 if ($retire) {
     # Install and verify the successor before retiring the old plugin. The new
     # hook refuses to run while the earlier device.bin is present. Do not run
     # the old uninstaller, which also clears the local enrollment.
-    $gate = [IO.File]::Open((Join-Path $previousFolder 'gate'),'OpenOrCreate','ReadWrite','None')
+    if (!$progressRecord) { Save-MeterRecovery $sourceFolder 'team-meter' }
+    if ($progressRecord) { Write-UpgradeStep 'migrating' }
     try {
         if ((Test-Path -LiteralPath $storage) -or !(Test-Path -LiteralPath (Join-Path $previousFolder 'device.bin'))) {
             throw 'Enrollment changed during setup. No storage was replaced.'
@@ -169,7 +291,7 @@ if ($retire) {
         if ($oldMarkets.Count) {
             $null = Read-CodexPluginData -Arguments @('marketplace','remove','team-meter')
         }
-    } finally { $gate.Dispose() }
+    } finally { $dataGate.Dispose(); $dataGate = $null }
     # Same Windows user, same parent directory. No credential is decrypted or
     # exported. Directory.Move refuses an existing destination.
     [IO.Directory]::Move($previousFolder,$storage)
@@ -178,6 +300,8 @@ if ($retire) {
     }
     Write-Output '已迁移原设备绑定、上报状态和暂停设置。无需再次申请。请审核新插件的两项 Hook。'
 }
+if ($progressRecord) { Write-UpgradeStep 'verified' }
+if ($dataGate) { $dataGate.Dispose(); $dataGate = $null }
 Write-Output "Installed and verified $plugin $version"
 if ($TeamLink -and !$bound) {
     & (Join-Path $cache 'report.ps1') -Mode prepare -TeamLink $TeamLink
@@ -188,3 +312,8 @@ if ($TeamLink -and !$bound) {
 }
 Write-Output "Optional local controls: $(Join-Path $cache 'usage.cmd')"
 Write-Output 'In Codex Settings > Hooks, review SessionStart and Stop yourself. Start a new chat after both approvals.'
+
+} finally {
+    if ($dataGate) { $dataGate.Dispose() }
+    $upgradeLock.Dispose()
+}

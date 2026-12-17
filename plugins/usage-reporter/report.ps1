@@ -1,29 +1,49 @@
 #Requires -Version 7.2
-param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare')][string]$Mode='run',[string]$TeamLink)
+param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare','groups','ungroup')][string]$Mode='run',[string]$TeamLink)
 $ErrorActionPreference='Stop'
 $dir=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
 $legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
 # Do not create the destination while an older enrollment is being transferred.
 if($Mode -eq 'run' -and (Test-Path -LiteralPath $legacy)){return}
 [void][IO.Directory]::CreateDirectory($dir)
+if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Check the reporter folder.'}
+foreach($file in Get-ChildItem -LiteralPath $dir -Force -Attributes ReparsePoint){throw 'Check the reporter files.'}
 $state="$dir\state.json"
 $device="$dir\device.bin"
 $join="$dir\team.bin"
 $pending="$dir\pending.json"
 $paused="$dir\paused"
 $summary=$null
+$enrolling="$dir\enroll.bin"
+$script:meterNode=$null
+$script:legacyIssue=$false
+$script:retryAfter=0
+$script:queueInfo=$null
+. "$PSScriptRoot\delivery.ps1"
 $attemptedSession=$null
+function Write-MeterFile([string]$path,[string]$value){
+    $tmp="$path.tmp"
+    $stream=[IO.File]::Open($tmp,'Create','Write','None')
+    try{
+        $bytes=[Text.Encoding]::UTF8.GetBytes($value)
+        $stream.Write($bytes,0,$bytes.Length)
+        $stream.Flush($true)
+    }finally{$stream.Dispose()}
+    [IO.File]::Move($tmp,$path,$true)
+}
 function Save-Json($path,$value){
-    [IO.File]::WriteAllText("$path.tmp",($value|ConvertTo-Json -Depth 6 -Compress))
-    [IO.File]::Move("$path.tmp",$path,$true)
+    Write-MeterFile $path ($value|ConvertTo-Json -Depth 6 -Compress)
+}
+function Test-MeterBacklog {
+    return ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath "$dir\outbox-v1.sqlite") -or
+        @(Get-ChildItem -LiteralPath $dir -Filter 'staging-*.bin*' -File).Count -gt 0)
 }
 function Hash-Value([string]$s){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).ToLowerInvariant()}
 function Secret-Text($s){[Net.NetworkCredential]::new('', $s).Password}
 function Get-SecretFile($path=$device){ (Secret-Text (Get-Content -Raw -LiteralPath $path | ConvertTo-SecureString))|ConvertFrom-Json }
 function Save-Secret($obj,$path=$device){
-    $sec=ConvertTo-SecureString ($obj|ConvertTo-Json -Compress) -AsPlainText -Force
-    [IO.File]::WriteAllText("$path.tmp",($sec|ConvertFrom-SecureString))
-    [IO.File]::Move("$path.tmp",$path,$true)
+    $sec=ConvertTo-SecureString ($obj|ConvertTo-Json -Compress -Depth 20) -AsPlainText -Force
+    Write-MeterFile $path ($sec|ConvertFrom-SecureString)
 }
 # Digests pin the approved origins without publishing a team URL or link.
 function Get-TeamOrigin([string]$link){
@@ -95,6 +115,8 @@ function Post-Report($address,$token,$payload){
 function Mark-State($label,$delay,$count=0){
     $record=@{status=$label;time=(Get-Date -Format s);next=[DateTimeOffset]::UtcNow.AddMinutes($delay).ToUnixTimeSeconds();records=$count}
     if($summary){$record.official=$summary}
+    if($script:queueInfo){$record.queue=$script:queueInfo}
+    if($label -in 'pending','bad-receipt','wait-relay'){$record.failures=[Math]::Min(9,([int]$prior.failures+1))}
     if($label -eq 'unverified' -and $attemptedSession){$record.probe=$attemptedSession}
     Save-Json $state $record
 }
@@ -111,7 +133,7 @@ function Get-OfficialSummary($sample){
     if($days.Count){$total=[long]0;foreach($n in $days.Values){$total+=$n}}
     return @{date=$date;today=$days[$date];monthKnown=$total;reportedDays=$days.Count;plan=$sample.plan;windowUsedPct=$sample.p}
 }
-function Read-LocalTotals {
+function Get-MeterRuntime {
     # The desktop runtime ships Node next to PowerShell. Other Windows
     # shells may have a different PSHOME or an old node.exe first on PATH.
     $bundled=Join-Path (Split-Path (Split-Path $PSHOME)) 'node\bin\node.exe'
@@ -127,14 +149,18 @@ function Read-LocalTotals {
     }
     foreach($exe in ($paths|Select-Object -Unique)){
         if(!$exe -or !(Test-Path -LiteralPath $exe -PathType Leaf)){continue}
-        try{
-            $raw=& $exe "$PSScriptRoot\local.mjs" 2>$null
-            if($LASTEXITCODE -ne 0 -or !$raw){continue}
-            $sample=$raw|ConvertFrom-Json
-            if($sample.state -in 'ok','partial','empty','unverified','local-error'){return $sample}
-        }catch{}
+        return $exe
     }
-    throw 'Local scanner unavailable'
+    return $null
+}
+function Read-LocalTotals {
+    $script:meterNode=Get-MeterRuntime
+    if(!$script:meterNode){throw 'Local scanner unavailable'}
+    $raw=& $script:meterNode "$PSScriptRoot\local.mjs" 2>$null
+    if($LASTEXITCODE -or !$raw){throw 'Local scanner unavailable'}
+    $sample=$raw|ConvertFrom-Json -Depth 16
+    if($sample.state -in 'ok','partial','empty','unverified','local-error'){return $sample}
+    throw 'Invalid local totals'
 }
 function Read-ApprovedUsage([switch]$IdentityOnly){
     $approvedHooks=$false
@@ -165,19 +191,25 @@ if($Mode -eq 'status'){
     if(Test-Path $device){
         $identityDevice=Get-SecretFile
         "Account recognition: $([bool]$identityDevice.identify)"
+        "Source groups: $([bool]$identityDevice.groupSince)"
         if($identityDevice.identify){"Device reference: $(Device-Ref $identityDevice)"}
         if($identityDevice.clearPending){"Removal pending. Run hide again when online."}
     }
     if(Test-Path $join){'Team installation configured. Only the owner can approve your application.'}
     if(Test-Path $state){Get-Content $state}
-    "Paused: $(Test-Path $paused) | Bound: $(Test-Path $device) | Pending: $(Test-Path $pending)"
+    "Paused: $(Test-Path $paused) | Bound: $(Test-Path $device) | Legacy pending: $(Test-Path $pending)"
+    if($identityDevice -and (Test-Path -LiteralPath "$dir\outbox-v1.sqlite")){
+        $status=Invoke-MeterQueue $identityDevice @{action='status'}
+        "Pending batches: $($status.stats.count) | Held: $($status.stats.held) | Protocol: $($status.protocol) | Used: $($status.stats.used)%"
+        if($status.stats.oldest){"Oldest UTC: $([DateTimeOffset]::FromUnixTimeMilliseconds($status.stats.oldest).ToString('u'))"}
+    }
     return
 }
 try{$lock=[IO.File]::Open("$dir\gate",'OpenOrCreate','ReadWrite','None')}catch{if($Mode -ne 'run'){throw 'Busy. Retry later.'};return}
 try{
     if($Mode -eq 'prepare'){
         $origin=Get-TeamOrigin $TeamLink
-        if((Test-Path $device) -or (Test-Path $legacy) -or (Test-Path $pending)){throw 'Already bound. Keep the existing enrollment.'}
+        if((Test-Path $device) -or (Test-Path $legacy) -or (Test-Path $enrolling) -or (Test-MeterBacklog)){throw 'Already bound. Keep the existing enrollment.'}
         if(Test-Path $join){
             $existing=Get-SecretFile $join
             if($existing.link -cne $TeamLink -or $existing.terminal){throw 'Review the previous team request in usage.cmd first.'}
@@ -186,6 +218,22 @@ try{
         Save-Secret @{link=$TeamLink;proof=(New-TeamSecret);key=(New-TeamSecret);binding='';requested=$false;terminal=''} $join
         if(!(Test-Path $state)){[IO.File]::Delete($paused)}
         Mark-State 'waiting-for-hooks' 0
+        return
+    }
+    if($Mode -in 'groups','ungroup'){
+        if(!(Test-Path -LiteralPath $device)){throw 'Bind a device first'}
+        $current=Get-SecretFile
+        if($Mode -eq 'groups'){
+            if($current.groupSince){Write-Host '已按本人选择开启来源分组。';return}
+            Write-Host "只从开启时间起向已绑定团队补充已核实本账号的每日分类。上传来源类别、来源证据类型、计数依据、去重后数量、输入、输出和缓存数。用途为修复与核对统计规则。"
+            Write-Host '来源分组可保留 800 天，前一版本及待核实尝试最多 120 天。关闭后不再发送待传分类，已入库历史按保留期处理。不会发送网址、会话内容、事件编号或其他账号的数量。'
+            if((Read-Host '确认开启请输入 YES') -cne 'YES'){return}
+            $since=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        }else{$since=0}
+        $current|Add-Member -NotePropertyName groupSince -NotePropertyValue $since -Force
+        Save-Secret $current
+        Mark-State 'bound' 0
+        Write-Host $(if($since){'已开启以后采集的来源分组。'}else{'已关闭来源分组。'})
         return
     }
     if($Mode -eq 'pause'){[IO.File]::WriteAllText($paused,'paused');return}
@@ -234,6 +282,19 @@ try{
                 }catch{throw 'Withdrawal pending. Stay paused and retry when online.'}
             }
         }
+        $recovery=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit-Recovery'
+        if((Test-Path -LiteralPath $recovery -PathType Container) -and
+            !((Get-Item -LiteralPath $recovery -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            foreach($file in Get-ChildItem -LiteralPath $recovery -File -Force){
+                if($file.Name -cmatch '^(?:before-\d+\.\d+\.\d+\.dpapi|upgrade\.json)(?:\.tmp)?$' -and
+                   !($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){[IO.File]::Delete($file.FullName)}
+            }
+        }
+        foreach($item in Get-ChildItem -LiteralPath $dir -File -Force){
+            if($item.Name -cmatch '^(?:staging-[a-f0-9]{32}\.bin(?:\.tmp)?|outbox-v1\.sqlite(?:-shm|-wal|-journal)?|enroll\.bin(?:\.tmp)?)$'){
+                [IO.File]::Delete($item.FullName)
+            }
+        }
         foreach($path in $device,$join,$pending,$state,"$join.tmp","$device.tmp","$pending.tmp","$state.tmp"){[IO.File]::Delete($path)}
         [IO.File]::WriteAllText($paused,'paused')
         return
@@ -241,7 +302,7 @@ try{
     if($Mode -eq 'resume'){[IO.File]::Delete($paused);return}
     if($Mode -eq 'bind'){
         if(Test-Path $join){throw 'Review the previous team request in usage.cmd first.'}
-        if((Test-Path $device) -or (Test-Path $legacy)){throw 'Already bound. Keep the existing enrollment.'}
+        if((Test-Path $device) -or (Test-Path $legacy) -or (Test-MeterBacklog)){throw 'Already bound. Keep the existing enrollment.'}
         $url=(Read-Host '团队提供的 HTTPS 中转地址 (workers.dev)').Trim().TrimEnd('/')
         if($url -notmatch '^https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$'){throw 'Invalid workers.dev URL'}
         $account=Read-ApprovedUsage
@@ -252,8 +313,15 @@ try{
         if((Read-Host '确认同意请输入 YES，其他输入取消') -cne 'YES'){return}
         $code=Secret-Text (Read-Host '请粘贴个人一次性绑定码（输入隐藏）' -AsSecureString)
         if($code -cnotmatch '^[0-9a-f]{32}$'){throw 'Invalid code'}
-        $key=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
-        $body=@{hash=(Hash-Value $key);plan=$plan}|ConvertTo-Json -Compress
+        if(Test-Path -LiteralPath $enrolling){
+            $reserved=Get-SecretFile $enrolling
+            $key=$reserved.key
+            if($reserved.url -cne $url -or $reserved.code -cne (Hash-Value $code) -or $reserved.binding -cne (Hash-Value "$key|$($email.ToLowerInvariant())")){throw 'Enrollment changed'}
+        }else{
+            $key=New-TeamSecret
+            Save-Secret @{url=$url;key=$key;code=(Hash-Value $code);binding=(Hash-Value "$key|$($email.ToLowerInvariant())")} $enrolling
+        }
+        $body=@{hash=(Hash-Value $key);plan=$plan;recover=$true}|ConvertTo-Json -Compress
         $replacement=Post-Report "$url/enroll" $code $body
         $enrollment=@{url=$url;key=$key;binding=(Hash-Value "$key|$($email.ToLowerInvariant())")}
         if($replacement){
@@ -261,6 +329,7 @@ try{
             Write-Host '已换绑。请使用工作账号新建对话，原会话不能用于首次确认。'
         }
         Save-Secret $enrollment
+        [IO.File]::Delete($enrolling)
         [IO.File]::Delete($paused)
         Mark-State 'bound' 0
         return
@@ -321,6 +390,8 @@ try{
     $snapshot.officialRead=[bool](!$officialFailed)
     try{
         $env:METER_THREAD=$thread
+        $env:METER_GROUP_SINCE=[string]$cfg.groupSince
+        if($cfg.groupSince){$snapshot.groupSince=[long]$cfg.groupSince}
         if($thread -and $cfg.boundAt -and !$cfg.pin){$attemptedSession=Hash-Value "$($cfg.key)|session|$thread"}
         $env:METER_PIN=$cfg.pin
         $env:METER_BOUND_AT=$cfg.boundAt
@@ -342,19 +413,6 @@ try{
         default {'unverified'}
     }
     if($officialFailed){$snapshot.state=if($snapshot.local.Count){'official-error'}else{'unavailable'}}
-    if(Test-Path $pending){
-        $old=Get-Content $pending -Raw|ConvertFrom-Json
-        # Keep the original observation time of any offline-only rows.
-        foreach($row in @($old.days)+@($old.local)){
-            if($null -ne $row -and !$row.at){$row|Add-Member -NotePropertyName at -NotePropertyValue $old.t -Force}
-        }
-        # A very old offline queue or a corrected PC clock must not block later uploads.
-        $validTime={ $_ -and $_.at -gt 0 -and $_.at -le $snapshot.t -and $_.at -ge ($snapshot.t-7776000000L) }
-        $priorLocal=@($old.local | Where-Object $validTime)
-        $priorDays=@($old.days | Where-Object $validTime)
-        if($priorLocal.Count){$snapshot.local=@($priorLocal+@($snapshot.local)|Group-Object d|Sort-Object Name|Select-Object -Last 31|ForEach-Object {$_.Group[-1]})}
-        $snapshot.days=@($priorDays+@($snapshot.days)|Group-Object d|Sort-Object Name|Select-Object -Last 90|ForEach-Object {$_.Group[-1]})
-    }
     if($cfg.boundAt){
         # A replacement account must not overwrite earlier amounts, including
         # rows merged from a retry. Align the cutoff with the dashboard's China date.
@@ -382,10 +440,24 @@ try{
             }
         }
     }
-    Save-Json $pending $snapshot
-    $stage='pending'
-    Post-Report "$($cfg.url)/v2" $cfg.key (Get-Content $pending -Raw)
-    [IO.File]::Delete($pending)
+    $stage='queue-error'
+    try{
+        if(@(Get-ChildItem -LiteralPath $dir -Filter 'staging-*.bin' -File).Count -ge 20){
+            Import-MeterSnapshots $cfg
+        }
+        Save-MeterSnapshot $cfg $snapshot
+        Import-MeterSnapshots $cfg
+    }catch{
+        if($script:stage -ne 'queue-full'){throw}
+        # Make room by delivering earlier batches. The new sealed file, if
+        # present, will be imported on the next event.
+        Send-MeterQueue $cfg
+        Mark-State 'queue-full' 5
+        return
+    }
+    Send-MeterQueue $cfg
+    if($script:legacyIssue -or $script:queueInfo.held){Mark-State 'queue-review' 60 $snapshot.days.Count;return}
+    if($script:queueInfo.count){Mark-State 'pending' 2 $snapshot.days.Count;return}
     if($officialFailed){Mark-State $snapshot.state 60 $snapshot.days.Count}
     elseif($snapshot.coverage -eq 'ok'){Mark-State 'sent' 360 $snapshot.days.Count}
     elseif($snapshot.coverage -eq 'partial'){Mark-State 'partial' 360 $snapshot.days.Count}
@@ -396,5 +468,11 @@ try{
         throw 'Operation failed. Check your sign-in, code, network and endpoint.'
     }
     if(!$stage){$stage='check-local-state'}
-    if($stage -eq 'team-retry'){Mark-State $stage 1}else{Mark-State $stage 20}
+    if($stage -eq 'team-retry'){Mark-State $stage 1}
+    elseif($stage -in 'pending','bad-receipt','wait-relay'){
+        $exponent=[Math]::Min(6,[int]$prior.failures)
+        $delay=[Math]::Min(360,5*[Math]::Pow(2,$exponent)+(Get-Random -Maximum 5))
+        Mark-State $stage ([Math]::Max([double]$delay,[double]$script:retryAfter))
+    }elseif($stage -in 'sequence-conflict','device-conflict','queue-locked','binding-rejected','newer-storage'){Mark-State $stage 360}
+    else{Mark-State $stage 20}
 }finally{$lock.Dispose()}

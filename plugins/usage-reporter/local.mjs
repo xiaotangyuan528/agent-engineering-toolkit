@@ -68,7 +68,7 @@ async function header(entry){
 // Retain only numeric usage, ownership and mirror-matching evidence. Raw
 // identifiers stay inside this process. Unknown routes never enable collection.
 async function readPage(page,from,to,issues){
- let m,provider,owner,child,boundary,start,physical=0,segment=0,turn='',prev=null
+ let m,provider,owner,head,proof,child,boundary,start,physical=0,segment=0,turn='',prev=null
  const records=[],events=[],compactions=new Map()
  const pageInfo={records,events,compactions,official:false}
  for await(const raw of lines(page.entry)){
@@ -82,6 +82,8 @@ async function readPage(page,from,to,issues){
    boundary=m.subagent_history_start_ordinal
    child=!!(m.forked_from_id||m.parent_thread_id||m.source?.subagent||count(boundary))
    provider=m.model_provider
+   head=provider==='openai'?'O':provider==='custom'?'C':provider?'X':'U'
+   proof=head==='O'?'H':null
    owner=!child
    start=Date.parse(m.timestamp)
    pageInfo.official=provider==='openai'&&owner
@@ -116,6 +118,7 @@ async function readPage(page,from,to,issues){
    // Only an explicitly owned settings event may override a custom header.
    provider=own?route:(owner&&provider==='openai'&&route==='openai'?'openai':null)
    // Never use a counter from a different provider or a parent as a baseline.
+   proof=own&&route==='openai'?'S':provider==='openai'&&head==='O'?'H':null
    if(previousProvider!==provider||wasOwned!==owner)prev=null
    if(owner&&provider==='openai')pageInfo.official=true
    segment++
@@ -149,7 +152,7 @@ async function readPage(page,from,to,issues){
    if(!inWindow)continue
    if(provider!=='openai'){issues.days.add(d);continue}
    if(!nonempty(p.response_id)||!u?.n){issues.days.add(d);continue}
-   records.push({d,ms,idx:physical,turn:p.turn_id||turn,segment,id:p.response_id,u,
+   records.push({d,ms,head,proof,basis:'R',idx:physical,turn:p.turn_id||turn,segment,id:p.response_id,u,
     total:p.thread_token_usage?.total_tokens})
    continue
   }
@@ -157,7 +160,7 @@ async function readPage(page,from,to,issues){
   if(!info)continue // A rate-limit-only event has no usage.
   const total=info.total_token_usage,n=total?.total_tokens,full=usage(total)
   const prior=prev
-  prev=count(n)?{n,full}:null
+  prev=count(n)?{n,full,ms}:null
   if(!inWindow)continue
   if(!owner||provider!=='openai'){issues.days.add(d);continue}
   if(prior&&prior.n===n&&numberKey(prior.full)===numberKey(full))continue
@@ -171,7 +174,7 @@ async function readPage(page,from,to,issues){
    continue
   }
   const key=[m.id,ms,n??'',numberKey(u)].join('|')
-  events.push({d,ms,idx:physical,segment,turn,u,total:n,key})
+  events.push({d,ms,head,proof,basis:last?.n?'L':'D',start:last?.n?ms:(prior?.ms??0),idx:physical,segment,turn,u,total:n,key})
  }
  return pageInfo
 }
@@ -212,7 +215,7 @@ function reconcile(page,seen,mirrors,fallback,add,issues){
    const score=Math.abs(e.idx-r.idx)+(sameUsage?0:1000)+(sameCount?0:100)
    if(score<distance){match=e;distance=score}
   }
-  if(match){match.matched=true;mirrors.add(match.key)}
+  if(match){match.matched=true;mirrors.add(match.key);r.start=Math.min(match.ms,r.ms)}
   const old=seen.get(r.id)
   if(old){
    if(numberKey(old.u)!==numberKey(r.u)){issues.days.add(r.d);issues.days.add(old.d)}
@@ -224,7 +227,7 @@ function reconcile(page,seen,mirrors,fallback,add,issues){
  for(const e of events)if(!e.matched&&!fallback.has(e.key))fallback.set(e.key,e)
 }
 
-export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=''){
+export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin='',groupSince=0){
  const from=day(now-30*86400000),to=day(now)
  const issues={read:false,days:new Set()}
  const none=state=>({state,local:[]})
@@ -247,9 +250,17 @@ export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=
  const identity=pin||anchor
  if(!identity)return none(issues.read?'local-error':'unverified')
  const seen=new Map(),mirrors=new Set(),fallback=new Map(),totals=new Map()
- const add=({d,u})=>{
+ const allowGroups=count(groupSince)&&groupSince>0&&groupSince<=now
+ const add=({d,u,ms,start=ms,head,proof,basis})=>{
   const row=totals.get(d)||{d,n:0,i:0,o:0,c:0}
   for(const key of ['n','i','o','c'])row[key]+=u[key]
+  if(allowGroups&&proof&&ms<=now&&ms>=groupSince&&start>=groupSince){
+   // Group only after reconciliation, never emit a path or an event key.
+   row.b??=[]
+   let g=row.b.find(x=>x[0]===head&&x[2]===proof&&x[3]===basis)
+   if(!g){g=[head,'O',proof,basis,0,0,0,0];row.b.push(g)}
+   g[4]++;g[5]+=u.i;g[6]+=u.o;g[7]+=u.c
+  }
   totals.set(d,row)
  }
  let verifiedAnchor=false,eligible=false,ambiguous=false
@@ -281,6 +292,6 @@ export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  try{
   const root=process.env.CODEX_HOME||path.join(os.homedir(),'.codex')
-  console.log(JSON.stringify(await scan(root,process.env.METER_THREAD,process.env.METER_PIN,Date.now(),Number(process.env.METER_BOUND_AT||0),process.env.METER_PREVIOUS_PIN)))
+  console.log(JSON.stringify(await scan(root,process.env.METER_THREAD,process.env.METER_PIN,Date.now(),Number(process.env.METER_BOUND_AT||0),process.env.METER_PREVIOUS_PIN,Number(process.env.METER_GROUP_SINCE||0))))
  }catch{console.log(JSON.stringify({state:'local-error',local:[]}))}
 }

@@ -15,7 +15,7 @@ import {test} from 'node:test'
 const settings=(i,route='openai',id=th)=>({timestamp:fileStamp(i),type:'event_msg',payload:{type:'thread_settings_applied',thread_id:id,thread_settings:{model_provider_id:route}}})
 const parent=(i,key,n)=>({...lr(i,key,n),payload:{...lr(i,key,n).payload,thread_id:'parent'}})
 const source=(rows,name='thread.jsonl',folder='sessions')=>({rows,folder,name})
-async function run(input,pin,thread=th,boundAt=0,previousPin=''){
+async function run(input,pin,thread=th,boundAt=0,previousPin='',groupSince=0){
  const root=mkdtempSync(join(tmpdir(),'meter-usage-')),files=[],dirs=new Set()
  try{
   for(const {rows,name,folder} of input){
@@ -26,7 +26,7 @@ async function run(input,pin,thread=th,boundAt=0,previousPin=''){
    writeFileSync(file,name.endsWith('.zst')?zstdCompressSync(bytes):bytes);files.push(file)
    utimesSync(file,now/1000,now/1000)
   }
-  return await scan(root,thread,pin,now,boundAt,previousPin)
+  return await scan(root,thread,pin,now,boundAt,previousPin,groupSince)
  }finally{
   for(const file of files)unlinkSync(file)
   for(const dir of dirs)rmdirSync(dir)
@@ -166,4 +166,18 @@ test('copied counters across Shanghai midnight stay scoped to the account and da
  const r=await run(input)
  assert.deepEqual(r.local.map(row=>[row.d,row.n]),[[day,10],['2026-12-15',10]])
  assert.equal((await run(input,r.identity,'other')).state,'unverified')
+})
+
+test('optional source evidence begins with consent, after provider segmentation and deduplication',async()=>{
+ const logs=[source([mt({model_provider:'custom'}),lr(1,'not-eligible',99),settings(2),lr(3,'old',30),lr(5,'owned',80),ev(5,110,80),ev(8,160,50),settings(9,'custom'),lr(10,'never',100)])]
+ const plain=await run(logs)
+ assert.equal(sum(plain),160)
+ assert.equal('b' in plain.local[0],false)
+ const grouped=await run(logs,pin,th,0,'',Date.parse(fileStamp(4)))
+ assert.deepEqual(grouped.local[0].b,[['C','O','S','R',1,70,10,0],['C','O','S','L',1,40,10,0]])
+ assert.doesNotMatch(JSON.stringify(grouped.local),/never|custom|test-1|owned|workspace/)
+ const delta=await run([source([mt(),ev(1,100),ev(2,150),ev(3,200)])],pin,th,0,'',Date.parse(fileStamp(2)))
+ assert.deepEqual(delta.local[0].b,[['O','O','H','D',1,50,0,0]])
+ const other=await run([source([mt({creator_account_id:'other'}),lr(2,'private',55)])],pin,th,0,'',Date.parse(fileStamp()))
+ assert.equal(other.local.length,0)
 })

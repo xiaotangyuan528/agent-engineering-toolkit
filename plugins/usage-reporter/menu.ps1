@@ -13,6 +13,20 @@ $labels=@{
     'account-changed'='账号已变化，暂停上报'; 'read-failed'='暂时无法读取用量，请检查登录状态'
     'official-error'='官方记录暂不可用'; 'binding-failed'='请核对设备绑定'
     'pending'='上报待重试'; 'unverified'='本机用量归属未核实'; 'unavailable'='暂无可用记录'
+    'queue-review'='有隔离记录或旧版文件待核，请保留文件并联系管理员'
+    'queue-full'='待传空间已满，新记录可能未保存。请先恢复联网补传'
+    'queue-error'='未能写入或读取待传数据。请检查磁盘空间和文件权限'
+    'runtime-error'='需要支持 SQLite 的桌面运行时，请检查 Codex 版本'
+    'binding-rejected'='上报授权已被拒绝。请保留本机数据并联系管理员'
+    'bad-receipt'='回执不匹配。已保留待传记录'
+    'wait-relay'='服务端暂不支持待传格式。已保留记录'
+    'newer-storage'='检测到较新数据格式。请恢复新版插件'
+    'queue-locked'='数据与绑定不匹配。请勿清除或重绑'
+    'sequence-conflict'='云端和本机进度不同。请保留本机数据'
+    'device-conflict'='绑定已改变，旧记录已停止上报'
+    'clock-conflict'='请核对电脑日期和时间'
+    'oversize-day'='单日数据超限，请保留文件并联系管理员'
+    'expired'='有超过补传期的记录，请联系管理员'
     'local-error'='本机暂估不可用'; 'check-local-state'='请检查本机状态'
 }
 function Show-TokenCount($n){
@@ -27,6 +41,12 @@ while($true){
         Write-Host "  $($labels[$info.status])    $($info.time)"
         if($info.status -eq 'unverified'){Write-Host '  请使用工作账号新建对话，旧对话可能属于其他账号。'}
         if($info.status -eq 'local-error'){Write-Host '  请检查 Codex 桌面运行环境和会话目录是否可读。'}
+        if($info.queue.count){
+            $q=$info.queue
+            $color=switch($q.pressure){'high'{'Red'} 'warning'{'Yellow'} default{'Gray'}}
+            Write-Host "  待处理 $($q.count) 批，其中隔离 $($q.held) 批。已使用 $($q.used)% 的 16 MiB 队列" -ForegroundColor $color
+            if($q.used -ge 70){Write-Host '  请尽快联网并使用已绑定账号。请勿卸载或清除绑定。' -ForegroundColor $color}
+        }
         if($info.official){
             $v=$info.official
             Write-Host "  官方用量 · $($v.date) · $($v.plan)"
@@ -43,7 +63,8 @@ while($true){
         Write-Host '  已选团队安装。审核两项 Hook 后提交登录邮箱，审批通过前不上传用量。'
     }else{Write-Host '  未绑定，仅保存在本机。'}
     Write-Host '  1 刷新状态    2 手动绑定（旧方式）    3 暂停    4 恢复'
-    Write-Host '  5 开启脱敏识别    6 关闭识别    7 撤回申请或清除本机绑定和缓存    0 退出'
+    Write-Host '  5 开启脱敏识别    6 关闭识别    7 撤回申请或清除本机绑定和缓存'
+    Write-Host '  8 开启每日来源分组（可选）    9 关闭来源分组    0 退出'
     $choice=Read-Host '选择操作'
     if($choice -eq '0'){break}
     try{
@@ -54,8 +75,10 @@ while($true){
             '4' {& $report resume}
             '5' {& $report identify}
             '6' {& $report hide}
+            '8' {& $report groups}
+            '9' {& $report ungroup}
             '7' {
-                if((Read-Host '待审申请将撤回，清除后将暂停统计，已批准的设备授权和云端历史保留。确认请输入 REMOVE') -ceq 'REMOVE'){
+                if((Read-Host '待审申请将撤回，未上传的记录也会永久删除，清除后将暂停统计，已批准的设备授权和云端历史保留。确认请输入 REMOVE') -ceq 'REMOVE'){
                     & $report forget
                 }
             }

@@ -12,6 +12,9 @@ try{
     New-Item $homeDir -ItemType Directory -Force | Out-Null
     $plugin=Join-Path $workspace 'plugins\usage-reporter'
     Copy-Item -LiteralPath "$plugin\report.ps1" -Destination $homeDir
+    Copy-Item -LiteralPath "$plugin\delivery.ps1" -Destination $homeDir
+    # Freeze only this fixture's clock, so the exercise survives the 90-day TTL.
+    (Get-Content -Raw -LiteralPath "$plugin\outbox.mjs").Replace('const now=Date.now()','const now=1796256005000')|Set-Content "$homeDir\outbox.mjs"
     $app="$homeDir\report.ps1"
     'console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-01",n:30,i:25,c:15,o:5}]}))'|Set-Content "$homeDir\local.mjs"
     $data="$homeDir\TeamCodexReporterToolkit"
@@ -65,8 +68,13 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         if($Prompt.Contains('YES')){if($mock.consent){return 'YES'}else{return 'NO'}}
         'https://demo.example.workers.dev'
     }
-    function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec){
+    function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec,[switch]$SkipHttpErrorCheck,$StatusCodeVariable,$ResponseHeadersVariable){
         if(!$Uri.StartsWith('https://demo.example.workers.dev/') -or $MaximumRedirection -ne 0){throw 'Unexpected destination'}
+        if($Uri.EndsWith('/v3/capabilities')){
+            Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 404
+            return @{ok=$false}
+        }
+        if($StatusCodeVariable){Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 200}
         $mock.calls++
         if($mock.fail){throw 'offline'}
         $mock.messages+=@($Body)
@@ -102,29 +110,30 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ($mock.calls -eq 1 -and (Test-Path "$data\device.bin")) 'enroll + DPAPI'
     $mock.fail=$true
     & $app
-    Assert-True ((Test-Path "$data\pending.json") -and $mock.calls -eq 2) 'offline buffer'
+    $offline=Get-Content -Raw -LiteralPath "$data\state.json"|ConvertFrom-Json
+    Assert-True ((Test-Path "$data\outbox-v1.sqlite") -and $offline.queue.count -eq 1 -and $offline.status -eq 'pending' -and $mock.calls -eq 2) 'encrypted offline buffer'
     $mock.fail=$false
-    $buffer=Get-Content "$data\pending.json" -Raw|ConvertFrom-Json
-    $buffer.t-=1000
-    $buffer.days+=@([pscustomobject]@{d='2026-01-01';n=10;at=1})
+    $buffer=@{t=1796255999000;days=@(@{d='2026-11-30';n=10});plan='plus';state='unverified';coverage='unverified';local=@()}
     $buffer|ConvertTo-Json -Depth 5 -Compress|Set-Content "$data\pending.json"
     $testDay='2026-12-02'
     [IO.File]::Delete("$data\state.json")
     & $app
-    Assert-True ($mock.calls -eq 3 -and ($mock.messages[-1]|ConvertFrom-Json).days.Count -eq 2 -and !(Test-Path "$data\pending.json")) 'merge and retry'
-    $merged=$mock.messages[-1]|ConvertFrom-Json
-    Assert-True ($merged.days[0].at -eq $buffer.t -and !$merged.days[1].at -and $merged.officialRead -and $merged.coverage -eq 'ok') 'retain offline timestamp and drop expired samples'
+    $total=$mock.calls
+    Assert-True ($total -eq 5 -and ($mock.messages[-3]|ConvertFrom-Json).days[0].d -eq '2026-12-01' -and !(Test-Path "$data\pending.json")) 'unacknowledged and migrated snapshots replay separately'
+    $migrated=$mock.messages[-2]|ConvertFrom-Json
+    $latest=$mock.messages[-1]|ConvertFrom-Json
+    Assert-True ($migrated.t -eq $buffer.t -and !$migrated.officialRead -and $latest.days[0].d -eq '2026-12-02' -and $latest.officialRead -and $latest.coverage -eq 'ok') 'retain original timestamp without fabricating observations'
     Assert-True (($mock.messages -join '') -notmatch 'demo@|binding|email|prompt|path') 'no identifier or content in request'
     & $app
-    Assert-True ($mock.calls -eq 3) 'throttle'
+    Assert-True ($mock.calls -eq $total) 'throttle'
     [IO.File]::Delete("$data\state.json")
     & $app pause
     & $app
-    Assert-True ($mock.calls -eq 3) 'pause'
+    Assert-True ($mock.calls -eq $total) 'pause'
     & $app resume
     $testMail='other@example.invalid'
     & $app
-    Assert-True ($mock.calls -eq 3 -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq 'account-changed') 'account switch'
+    Assert-True ($mock.calls -eq $total -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq 'account-changed') 'account switch'
     $testMail='demo@example.invalid'
     $originalScanner=Get-Content "$homeDir\local.mjs" -Raw
     foreach($quality in 'partial','empty','unverified','local-error'){
@@ -143,7 +152,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $enrollment|Add-Member -NotePropertyName previousPin -NotePropertyValue ('a'*64)
     $serialized=$enrollment|ConvertTo-Json -Compress
     [IO.File]::WriteAllText("$data\device.bin",((ConvertTo-SecureString $serialized -AsPlainText -Force)|ConvertFrom-SecureString))
-    $queued=@{t=1796255999000;days=@(@{d='2026-12-01';n=456});local=@(@{d='2026-12-01';n=88;i=80;o=8;c=2})}
+    $queued=@{t=1796255999000;plan='plus';days=@(@{d='2026-12-01';n=456});local=@(@{d='2026-12-01';n=88;i=80;o=8;c=2})}
     $queued|ConvertTo-Json -Depth 6|Set-Content "$data\pending.json"
     [IO.File]::Delete("$data\state.json")
     & $app
@@ -213,7 +222,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock.requests=@()
     $mock.outbound=@()
     $mock.code=200
-    function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec,[switch]$SkipHttpErrorCheck,$StatusCodeVariable){
+    function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec,[switch]$SkipHttpErrorCheck,$StatusCodeVariable,$ResponseHeadersVariable){
         if($MaximumRedirection -ne 0 -or $Method -ne 'Post' -or $ContentType -ne 'application/json'){throw 'Unsafe request'}
         if($Uri -eq $mockLink){
             if($Headers.Origin -cne $mockPortal -or $Headers['X-Team'] -ne '1' -or $Headers.Authorization -cnotmatch '^Bearer [0-9a-f]{64}$'){throw 'Missing enrollment proof'}
@@ -222,6 +231,11 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
             if($mock.fail){throw 'Offline'}
             return @{state=$mock.decision;relay=$mock.destination}
         }
+        if($Uri -eq "$mockRelay/v3/capabilities"){
+            Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 404
+            return @{ok=$false}
+        }
+        Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 200
         if($Uri -ne "$mockRelay/v2"){throw 'Unexpected destination'}
         $mock.outbound+=@(@{proof=$Headers.Authorization;raw=$Body;obj=($Body|ConvertFrom-Json)})
         return @{ok=$true;version=2}
@@ -301,7 +315,76 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ((Test-Path "$data\device.bin") -and !(Test-Path "$data\team.bin") -and (Get-Label) -eq 'sent' -and $mock.outbound.Count -eq 1) 'first report follows approval automatically'
     $first=$mock.outbound[0]
     Assert-True ($first.raw -notmatch 'demo@|email|binding|proof' -and $first.obj.days.Count -eq 1 -and (Get-TestDigest ($first.proof.Substring(7))) -eq $issued.obj.device -and $first.proof -ne $issued.proof) 'separate device key matches digest and usage excludes email'
+    # Pilot using an isolated, frozen UTC clock. Record only synthetic fields.
+    $entryBefore=Get-Content "$data\device.bin" -Raw
+    $mock.consent=$false
+    & $app groups
+    Assert-True ($entryBefore -ceq (Get-Content "$data\device.bin" -Raw)) 'declining source evidence leaves the binding byte-for-byte intact'
+    $mock.consent=$true
+    $pilotScript=(Get-Content -Raw -LiteralPath $app).Replace('$since=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()','$since=1796255998000')
+    Set-Content -LiteralPath $app -Value $pilotScript
+    & $app groups
+    $mock.v3=@{seq=0;hash=$null;epoch='a'*32;simulation='rate';data=@();checks=0}
+    $scanner='console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-03",n:30,i:25,c:15,o:5,b:[["C","O","S","R",1,20,5,10]]}]}))'
+    Set-Content "$homeDir\local.mjs" $scanner
+    function Invoke-RestMethod($Method,$Uri,$Headers,$ContentType,$Body,$MaximumRedirection,$TimeoutSec,[switch]$SkipHttpErrorCheck,$StatusCodeVariable,$ResponseHeadersVariable){
+        if($Method -ne 'Post' -or $MaximumRedirection -ne 0 -or $first.proof -cne $Headers.Authorization){throw 'Changed binding'}
+        $server=$mock.v3
+        Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 200
+        if($Uri -eq "$mockRelay/v3/capabilities"){
+            $server.checks++
+            $server.pilot=($Body|ConvertFrom-Json).pilot
+            if($server.simulation -eq 'rate'){
+                Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 429
+                Set-Variable -Scope 1 -Name $ResponseHeadersVariable -Value @{'Retry-After'=@('3600')}
+                return @{ok=$false}
+            }
+            if($server.simulation -eq 'deny'){
+                Set-Variable -Scope 1 -Name $StatusCodeVariable -Value 401
+                return @{ok=$false}
+            }
+            return @{ok=$true;version=3;seq=$server.seq;hash=$server.hash;epoch=$server.epoch;parser=1;limit=16384;gzip=$false}
+        }
+        if($Uri -ne "$mockRelay/v3" -or (Get-TestDigest $Body) -cne $Headers['X-Meter-Digest']){throw 'Bad body digest or destination'}
+        $v=$Body|ConvertFrom-Json
+        if($v.epoch -cne $server.epoch -or $v.seq -ne $server.seq+1){throw 'Bad sequence'}
+        $server.data+=@($Body)
+        if($server.simulation -eq 'bad'){return @{ok=$true;version=2}}
+        $server.seq=$v.seq
+        $server.hash=$Headers['X-Meter-Digest']
+        if($server.simulation -eq 'lost'){throw 'Dropped after commit'}
+        return @{ok=$true;version=3;epoch=$v.epoch;seq=$v.seq;committed=$true;hash=$server.hash}
+    }
+    Invoke-TestEvent
+    $qstate=Get-Content "$data\state.json" -Raw|ConvertFrom-Json
+    Assert-True ($mock.v3.pilot -and $qstate.queue.count -eq 1 -and $qstate.status -eq 'pending' -and $qstate.next -ge [DateTimeOffset]::UtcNow.AddMinutes(58).ToUnixTimeSeconds()) '429 respects Retry-After and retains staged batch'
+    $mock.v3.simulation='bad'
+    Invoke-TestEvent
+    Assert-True ((Get-Label) -eq 'bad-receipt' -and $mock.v3.seq -eq 0 -and $mock.v3.data.Count -eq 1) 'generic success cannot clear v3 queue'
+    $mock.v3.simulation='lost'
+    Invoke-TestEvent
+    $captured=$mock.v3.data[0]|ConvertFrom-Json
+    Assert-True ($mock.v3.data[1] -ceq $mock.v3.data[0] -and $captured.local[0].b[0][0] -ceq 'C' -and $captured.groupSince -eq 1796255998000 -and $captured.parser -eq 1) 'retry carries exactly the consented evidence and identical bytes'
+    Assert-True (($mock.v3.data -join '') -notmatch 'email|proof|demo@|https|session|pin|binding' -and (Get-Label) -eq 'pending') 'no raw identifiers or body credentials after dropped ACK'
+    $mock.v3.simulation='ok'
+    Invoke-TestEvent
+    Assert-True ((Get-Label) -eq 'sent' -and $mock.v3.data.Count -eq 2 -and $mock.v3.seq -eq 1) 'committed lost receipt recovered on next event'
+    $mock.v3.simulation='deny'
+    $sampleTokens=117
+    Invoke-TestEvent
+    Assert-True ((Get-Label) -eq 'binding-rejected' -and $mock.v3.data.Count -eq 2) '401 preserves pending data and never re-enrolls'
+    & $app ungroup
+    $mock.v3.simulation='ok'
+    Invoke-TestEvent
+    Assert-True ((Get-Label) -eq 'sent' -and !$mock.v3.pilot -and $mock.v3.data.Count -gt 2 -and ($mock.v3.data[2..($mock.v3.data.Count-1)] -join '') -notmatch 'groupSince|"b"') 'disabling evidence strips pending groups and preserves enrollment'
+    $busy=[IO.File]::Open("$data\gate",'Open','ReadWrite','None')
+    try{
+        $before=$mock.v3.checks
+        Invoke-TestEvent
+        Assert-True ($mock.v3.checks -eq $before) 'a concurrent hook exits silently'
+    }finally{$busy.Dispose()}
     & $app forget
+    Assert-True (!(Test-Path "$data\outbox-v1.sqlite")) 'explicit forget clears only this isolated queue'
 }finally{
     $env:CODEX_THREAD_ID=$savedThread
     $env:LOCALAPPDATA=$original
@@ -310,7 +393,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         if($actual -ceq $homeDir -and (Split-Path $actual -Parent) -eq $tempRoot -and (Split-Path $actual -Leaf) -match '^reporter-tests-[0-9a-f]{32}$' -and
            !((Get-Item -Force -LiteralPath $actual).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
            !(Get-ChildItem -LiteralPath $actual -Force -Recurse -Attributes ReparsePoint)){
-            foreach($file in 'report.ps1','collect.ps1','local.mjs','TeamCodexReporterToolkit\gate','TeamCodexReporterToolkit\paused'){
+            foreach($file in 'report.ps1','delivery.ps1','outbox.mjs','collect.ps1','local.mjs','TeamCodexReporterToolkit\gate','TeamCodexReporterToolkit\paused'){
                 [IO.File]::Delete((Join-Path $actual $file))
             }
             if((Test-Path -LiteralPath $data) -and !(Get-ChildItem -Force -LiteralPath $data)){[IO.Directory]::Delete($data,$false)}

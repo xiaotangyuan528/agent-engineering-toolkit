@@ -21,7 +21,7 @@ jobs:
       - run: python scripts/build.py
       - run: python scripts/validate_package.py
       - run: git diff --exit-code
-      - run: node --test scripts/test_usage_scanner.mjs
+      - run: node --test scripts/test_usage_scanner.mjs scripts/test_usage_outbox.mjs
       - run: python scripts/test_independent_install.py
       - run: npm install --global @openai/codex
       - run: python scripts/test_codex_install.py
