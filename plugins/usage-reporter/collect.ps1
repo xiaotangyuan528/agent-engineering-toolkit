@@ -9,6 +9,21 @@ function Get-MeterPlan([string]$PlanType) {
         default { throw 'Unsupported account' }
     }
 }
+function Get-MeterDays($Usage) {
+    if ($null -eq $Usage.dailyUsageBuckets) { throw 'No official response' }
+    $days = @{}
+    foreach ($item in $Usage.dailyUsageBuckets) {
+        $d = $item.startDate
+        $n = $item.tokens
+        $parsed = [datetime]::MinValue
+        if ($d -isnot [string] -or $d -cnotmatch '^20\d\d-\d\d-\d\d$' -or
+            ![datetime]::TryParseExact($d,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$parsed) -or
+            ($n -isnot [long] -and $n -isnot [int]) -or $n -lt 0 -or $n -gt 9007199254740991L -or
+            ($days.ContainsKey($d) -and $days[$d] -ne $n)) { throw 'Invalid or conflicting official record' }
+        $days[$d] = $n
+    }
+    foreach ($d in ($days.Keys | Sort-Object | Select-Object -Last 90)) { @{d=$d;n=$days[$d]} }
+}
 $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
 if (!$package) { throw 'Codex desktop package not found' }
 $process = New-Object System.Diagnostics.Process
@@ -38,7 +53,7 @@ function Invoke-CodexRead($number, $method, $parameters) {
 try {
     $started = $process.Start()
     $process.BeginErrorReadLine()
-    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.7.0'};capabilities=@{experimentalApi=$true}}
+    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.7.1'};capabilities=@{experimentalApi=$true}}
     $process.StandardInput.WriteLine('{"method":"initialized"}')
     # Each hook runs independently. Wait for both decisions before accessing usage.
     $listed = Invoke-CodexRead 6 'hooks/list' @{}
@@ -56,11 +71,15 @@ try {
     if (!$email) {throw 'Unsupported account'}
     if ($IdentityOnly) { return }
     $officialFailed=$false
-    try{$usage = Invoke-CodexRead 3 'account/usage/read' @{}}catch{$usage=$null;$officialFailed=$true}
-    $days = @($usage.dailyUsageBuckets | Where-Object { $_.startDate -and $null -ne $_.tokens } | Sort-Object startDate | Select-Object -Last 90 | ForEach-Object { @{d=$_.startDate;n=$_.tokens} })
-    if ($null -eq $usage.dailyUsageBuckets) {$officialFailed=$true}
+    try {
+        $usage = Invoke-CodexRead 3 'account/usage/read' @{}
+        $days = @(Get-MeterDays $usage)
+    } catch { $days=@();$officialFailed=$true }
     $pct=$null
-    try { $pct=(Invoke-CodexRead 4 'account/rateLimits/read' @{}).rateLimits.primary.usedPercent } catch {}
+    try {
+        $number=(Invoke-CodexRead 4 'account/rateLimits/read' @{}).rateLimits.primary.usedPercent
+        if(($number -is [int] -or $number -is [long]) -and $number -ge 0 -and $number -le 100){$pct=$number}
+    } catch {}
     $again=(Invoke-CodexRead 5 'account/read' @{refreshToken=$false}).account
     if ($again.email -ne $email -or $again.planType -cne $rawPlan) {throw 'Account changed'}
     $snapshot=@{days=$days;plan=$plan;p=$pct;t=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}

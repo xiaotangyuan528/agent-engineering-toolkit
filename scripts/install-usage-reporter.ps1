@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.7.0'
-$bundleSha = '633b83026b2528324d6429e2abb1d9fc21e54861eaacc0af89826c826cc5cda9'
+$version = '0.7.1'
+$bundleSha = '2470a844012c95f41aa54cf216bcd42d1816ca841a06da140c0779fc3a17ceca'
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
@@ -107,7 +107,7 @@ if ($retire) {
 # Do not wait for unrelated remote marketplace catalogs to answer.
 $catalog = Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0','0.7.0')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
 if (!$installed.Count -or $installed[0].version -cne $version) {

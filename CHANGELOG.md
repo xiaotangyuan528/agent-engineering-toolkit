@@ -1,5 +1,12 @@
 # Changelog
 
+## Usage Reporter 0.7.1
+
+- Keep the v2 daily reporting contract. Server-side changes to totals or quota displays do not require a plugin update.
+- Retry the first unverified replacement binding on a different chat without changing normal upload or offline retry intervals. Keep the session fingerprint local.
+- Deduplicate identical official days and isolate conflicting responses. Preserve valid quota snapshots even without an official day.
+- Locate the desktop Node runtime from non-bundled shells. Keep existing enrollment and pause state on upgrades from 0.7.0.
+
 ## Usage Reporter 0.7.0
 
 - Support ProLite accounts under the Pro display name. Check the underlying plan again before reporting.

@@ -12,6 +12,7 @@ $join="$dir\team.bin"
 $pending="$dir\pending.json"
 $paused="$dir\paused"
 $summary=$null
+$attemptedSession=$null
 function Save-Json($path,$value){
     [IO.File]::WriteAllText("$path.tmp",($value|ConvertTo-Json -Depth 6 -Compress))
     [IO.File]::Move("$path.tmp",$path,$true)
@@ -89,10 +90,12 @@ function Update-TeamEnrollment {
 function Post-Report($address,$token,$payload){
     $res=Invoke-RestMethod -Method Post -Uri $address -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $payload -MaximumRedirection 0 -TimeoutSec 12
     if(!$res.ok -or ($address.EndsWith('/v2') -and $res.version -ne 2)){throw 'Rejected'}
+    if($address.EndsWith('/enroll')){return $res.replacement -is [bool] -and $res.replacement}
 }
 function Mark-State($label,$delay,$count=0){
     $record=@{status=$label;time=(Get-Date -Format s);next=[DateTimeOffset]::UtcNow.AddMinutes($delay).ToUnixTimeSeconds();records=$count}
     if($summary){$record.official=$summary}
+    if($label -eq 'unverified' -and $attemptedSession){$record.probe=$attemptedSession}
     Save-Json $state $record
 }
 function Get-OfficialSummary($sample){
@@ -107,6 +110,31 @@ function Get-OfficialSummary($sample){
     $total=$null
     if($days.Count){$total=[long]0;foreach($n in $days.Values){$total+=$n}}
     return @{date=$date;today=$days[$date];monthKnown=$total;reportedDays=$days.Count;plan=$sample.plan;windowUsedPct=$sample.p}
+}
+function Read-LocalTotals {
+    # The desktop runtime ships Node next to PowerShell. Other Windows
+    # shells may have a different PSHOME or an old node.exe first on PATH.
+    $bundled=Join-Path (Split-Path (Split-Path $PSHOME)) 'node\bin\node.exe'
+    $paths=@($bundled)
+    if(!(Test-Path -LiteralPath $bundled)){
+        if(Get-Command Get-AppxPackage -ErrorAction SilentlyContinue){
+            try{
+                $paths+=@(Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' -ErrorAction Stop|Sort-Object Version -Descending|
+                    ForEach-Object {Join-Path $_.InstallLocation 'dependencies\node\bin\node.exe'})
+            }catch{}
+        }
+        $paths+=@((Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1).Source)
+    }
+    foreach($exe in ($paths|Select-Object -Unique)){
+        if(!$exe -or !(Test-Path -LiteralPath $exe -PathType Leaf)){continue}
+        try{
+            $raw=& $exe "$PSScriptRoot\local.mjs" 2>$null
+            if($LASTEXITCODE -ne 0 -or !$raw){continue}
+            $sample=$raw|ConvertFrom-Json
+            if($sample.state -in 'ok','partial','empty','unverified','local-error'){return $sample}
+        }catch{}
+    }
+    throw 'Local scanner unavailable'
 }
 function Read-ApprovedUsage([switch]$IdentityOnly){
     $approvedHooks=$false
@@ -226,14 +254,37 @@ try{
         if($code -cnotmatch '^[0-9a-f]{32}$'){throw 'Invalid code'}
         $key=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
         $body=@{hash=(Hash-Value $key);plan=$plan}|ConvertTo-Json -Compress
-        Post-Report "$url/enroll" $code $body
-        Save-Secret @{url=$url;key=$key;binding=(Hash-Value "$key|$($email.ToLowerInvariant())")}
+        $replacement=Post-Report "$url/enroll" $code $body
+        $enrollment=@{url=$url;key=$key;binding=(Hash-Value "$key|$($email.ToLowerInvariant())")}
+        if($replacement){
+            $enrollment.boundAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            Write-Host '已换绑。请使用工作账号新建对话，原会话不能用于首次确认。'
+        }
+        Save-Secret $enrollment
         [IO.File]::Delete($paused)
         Mark-State 'bound' 0
         return
     }
     if((Test-Path $paused) -or (Test-Path $legacy)){return}
-    if((Test-Path $state) -and (Get-Content $state -Raw|ConvertFrom-Json).next -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()){return}
+    $prior=if(Test-Path -LiteralPath $state){Get-Content -LiteralPath $state -Raw|ConvertFrom-Json}
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $cooling=$prior.next -gt $now
+    # The first eligible chat can start just after a resumed, retired chat.
+    # Recheck once for a different session when enrollment has no verified pin.
+    # Never accelerate a successful upload, an offline retry or a team request.
+    if($cooling -and ($prior.status -ne 'unverified' -or !(Test-Path -LiteralPath $device) -or
+        (Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $join))){return}
+    $thread=$env:CODEX_THREAD_ID
+    if(!$thread -and [Console]::IsInputRedirected){
+        try{$thread=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id}catch{}
+    }
+    if($cooling){
+        if(!$thread){return}
+        $previous=Get-SecretFile
+        if($previous.pin -or !$previous.boundAt){return}
+        $probe=Hash-Value "$($previous.key)|session|$thread"
+        if($prior.probe -ceq $probe){return}
+    }
     $stage='read-failed'
     Mark-State 'checking' 5
     if((Test-Path $join) -and !(Test-Path $device)){
@@ -269,16 +320,12 @@ try{
     $snapshot.coverage='local-error'
     $snapshot.officialRead=[bool](!$officialFailed)
     try{
-        $env:METER_THREAD=$env:CODEX_THREAD_ID
-        if(!$env:METER_THREAD -and [Console]::IsInputRedirected){
-            try{$env:METER_THREAD=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id}catch{}
-        }
+        $env:METER_THREAD=$thread
+        if($thread -and $cfg.boundAt -and !$cfg.pin){$attemptedSession=Hash-Value "$($cfg.key)|session|$thread"}
         $env:METER_PIN=$cfg.pin
         $env:METER_BOUND_AT=$cfg.boundAt
         $env:METER_PREVIOUS_PIN=$cfg.previousPin
-        $nodePath=Join-Path (Split-Path (Split-Path $PSHOME)) 'node\bin\node.exe'
-        if(!(Test-Path -LiteralPath $nodePath)){ $nodePath=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source }
-        $sample= & $nodePath "$PSScriptRoot\local.mjs" | ConvertFrom-Json
+        $sample=Read-LocalTotals
         if($sample.state -in 'ok','partial','empty' -and $sample.identity -and (!$cfg.pin -or $cfg.pin -ceq $sample.identity)){
             if(!$cfg.pin){
                 $cfg|Add-Member -NotePropertyName pin -NotePropertyValue $sample.identity -Force
@@ -326,6 +373,7 @@ try{
             # Tag visible rows with their read time, without generating false
             # missing observations for dates belonging to the previous account.
             $snapshot.officialRead=$false
+            if(!$officialFailed){$snapshot.coveredFrom=$startDay}
             foreach($row in $snapshot.days){
                 if(!$row.at){
                     if($row -is [Collections.IDictionary]){$row['at']=$snapshot.t}

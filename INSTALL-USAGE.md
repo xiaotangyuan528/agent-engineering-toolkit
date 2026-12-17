@@ -20,7 +20,7 @@
 
 ## 供 Codex 执行的本机安装步骤
 
-收到专用团队链接时请遵循该链接的说明，先说明收集范围和目的地，且仅在本人选择团队安装时使用链接。请勿自行推测或替换团队地址。仅在当前用户明确提出安装请求时操作。若只需要查看说明，请勿执行。目标插件是 `usage-reporter@agent-engineering-toolkit`，版本 `0.7.0`。使用当前 Windows 用户和正常的安装权限，不修改任何 Hook 信任记录，不替用户确认绑定，不执行采集脚本。
+收到专用团队链接时请遵循该链接的说明，先说明收集范围和目的地，且仅在本人选择团队安装时使用链接。请勿自行推测或替换团队地址。仅在当前用户明确提出安装请求时操作。若只需要查看说明，请勿执行。目标插件是 `usage-reporter@agent-engineering-toolkit`，版本 `0.7.1`。使用当前 Windows 用户和正常的安装权限，不修改任何 Hook 信任记录，不替用户确认绑定，不执行采集脚本。
 
 1. 在 PowerShell 7 检查系统和 Codex 桌面客户端。检查是否已有旧版 `usage-reporter@team-meter`。如有，先确认本人是否要求迁移，按下方「旧版迁移」操作。无需检查或复制任何凭据。
 2. 从本仓库下载[安装脚本](scripts/install-usage-reporter.ps1)，核对 SHA-256 和代码。脚本使用官方 Codex CLI 注册市场、校验包并单独安装统计插件。它不会重置其他插件或改写现有设备绑定。可在 PowerShell 7 运行下列命令。
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) ('setup-usage-' + [guid]::NewGuid().ToString('N') + '.ps1')
 $source = 'https://raw.githubusercontent.com/xiaotangyuan528/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
 Invoke-WebRequest -Uri $source -OutFile $file -MaximumRedirection 0
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'D0CFFC833176486F7BB927D411475A052DBB826100712AC40BBC522FDC3BEAEE') {
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '9CBFAD4015A8F813171A1AE3A800B72C6FB88524443D16E2FF2157C18F6F55E4') {
     throw '安装脚本校验不通过，请刷新官方安装页重新核对。'
 }
 Get-Content -LiteralPath $file
@@ -61,12 +61,12 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 打开安装器返回的 `usage.cmd`。默认位置如下。使用自定义 `CODEX_HOME` 时，将 `%USERPROFILE%\.codex` 换成对应目录。
 
 ```text
-%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.7.0\usage.cmd
+%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.7.1\usage.cmd
 ```
 
 **本机模式**仅通过 Codex 自带的账户用量接口读取当前账号的官方记录，在 `%LOCALAPPDATA%\TeamCodexReporterToolkit` 保存用量摘要和采集状态。摘要列出采集日期、当日 Token、本月已有记录的合计和天数、套餐及窗口使用率。日期按北京时间选择，官方日记录沿用返回的日期。缺失项显示为暂无记录。未绑定时不扫描本机会话日志。
 
-套餐标识 `prolite` 按 Codex 的显示名归类为 Pro。管理员为原成员更换账号并设置换绑时间后，新账号只补报换绑日及之后的日值，换绑日按北京时间计算。请在换绑后新开会话确认账号归属。
+套餐标识 `prolite` 按 Codex 的显示名归类为 Pro。管理员为原成员更换账号并设置换绑时间后，新账号只补报换绑日及之后的日值，换绑日按北京时间计算。请在换绑后新开会话确认账号归属。新版服务在替换已有记录的设备时会标记换绑。尚未确认新身份时，新会话可以提前重试一次，同一会话仍受间隔限制。用于区分会话的摘要只保存在设备上，统计覆盖的起始日期随日表上报。
 
 两项 Hook 都启用并经本人审核后，在会话启动或恢复、回答结束时异步检查。成功统计后通常 6 小时内跳过。待审时仅在后续会话事件查询结果，最短间隔 15 秒。没有会话时不定时唤醒。可随时在本机菜单暂停或恢复。
 
@@ -78,9 +78,13 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 - “本机暂无记录”表示读到了符合条件的会话，当前没有可用日值。没有足够证据确认来源时显示“归属待核实”。
 - 按接口日期保留官方值，缺失时使用可用暂估。采样时间只能说明客户端何时看到了记录。断网重传会保留首次读取该条数据的时间。旧版中转可能只显示“归属待核实”。
 
+## 更新与兼容性
+
+服务端基于已上报的按日汇总计算报表、选择统计来源和展示最近的额度采样。使用兼容上报接口的已绑定成员无需为这些调整更新插件。只有涉及本机读取、会话识别、重试逻辑或上报协议变更的修复才需要安装新版本。插件不下载执行云端脚本，不自动批准 Hook。
+
 ## 可选的团队看板
 
-使用团队链接时，安装器会校验目标站点、插件文件和版本，把申请配置加密保存在当前用户的 Windows 配置中。安装器不读取账号。首次自动申请以触发时登录的 Codex 邮箱为准，请确认使用了正确的账号。待审申请有效期为 7 天，管理员处理后不再在审批列表中展示邮箱。邮箱由客户端申报，系统未验证收件权。0.4.0、0.5.0、0.5.1 和 0.6.0 可以通过同一市场升级。原绑定、暂停状态和待传队列会保留。已绑定设备再次使用团队链接时只升级插件，不会重复申请或改绑。已停用的插件需本人先确认是否启用。
+使用团队链接时，安装器会校验目标站点、插件文件和版本，把申请配置加密保存在当前用户的 Windows 配置中。安装器不读取账号。首次自动申请以触发时登录的 Codex 邮箱为准，请确认使用了正确的账号。待审申请有效期为 7 天，管理员处理后不再在审批列表中展示邮箱。邮箱由客户端申报，系统未验证收件权。0.4.0、0.5.0、0.5.1、0.6.0 和 0.7.0 可以通过同一市场升级。原绑定、暂停状态和待传队列会保留。已绑定设备再次使用团队链接时只升级插件，不会重复申请或改绑。已停用的插件需本人先确认是否启用。
 
 **团队显示名和邮箱**　启用自动命名的团队会在审批时默认采用工作邮箱前缀作为显示名。获准查看对应用量的人能在看板和报表中看到显示名。如需使用代号，请在审批前告知管理员。审批后清除申请中的完整邮箱。通过后保留接入时的脱敏邮箱，供超级管理员和成员管理员核对，直至换绑或撤销设备。结合显示名和域名可能推知完整邮箱。具体范围以安装前的团队链接说明为准。
 

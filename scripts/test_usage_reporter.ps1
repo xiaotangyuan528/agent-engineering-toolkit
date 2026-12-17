@@ -2,6 +2,7 @@
 # Offline, synthetic account data only. Never use the normal reporter directory.
 $ErrorActionPreference='Stop'
 $original=$env:LOCALAPPDATA
+$savedThread=$env:CODEX_THREAD_ID
 $workspace=Split-Path -Parent $PSScriptRoot
 $tempRoot=[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
 $homeDir=Join-Path $tempRoot ("reporter-tests-"+[guid]::NewGuid().ToString('N'))
@@ -28,6 +29,15 @@ try{
     $rejected=$false
     try{Get-MeterPlan 'self_serve_business_prolite'}catch{$rejected=$true}
     Assert-True $rejected 'do not map business plans to individual Pro'
+    $zero=@{startDate='2026-12-01';tokens=0}
+    $sampleDays=@(Get-MeterDays @{dailyUsageBuckets=@($zero,$zero)})
+    Assert-True ($sampleDays.Count -eq 1 -and $sampleDays[0].n -eq 0) 'same official day and zero never duplicated'
+    Assert-True (@(Get-MeterDays @{dailyUsageBuckets=@()}).Count -eq 0) 'empty official response has no invented zero'
+    foreach($bad in @(@{startDate='2026-12-01';tokens=4},@{startDate='2026-02-30';tokens=4},@{startDate='2026-12-02';tokens=-1})){
+        $refused=$false
+        try{$null=Get-MeterDays @{dailyUsageBuckets=@($zero,$bad)}}catch{$refused=$true}
+        Assert-True $refused 'invalid official series cannot poison pending uploads'
+    }
     $guard=$collector.Substring($collector.IndexOf('    $hooks = '),$collector.IndexOf('    $account = ')-$collector.IndexOf('    $hooks = '))
     $sampleCollector=@'
 $listed=@{data=@(@{hooks=$probeHooks})}
@@ -60,7 +70,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         $mock.calls++
         if($mock.fail){throw 'offline'}
         $mock.messages+=@($Body)
-        @{ok=$true;version=2;identity=1}
+        @{ok=$true;version=2;identity=1;replacement=$mock.replacement}
     }
     & $app
     Assert-True ($mock.reads -eq 0 -and $mock.calls -eq 0) 'no collection before review'
@@ -146,6 +156,33 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     & $app
     $sent=$mock.messages[-1]|ConvertFrom-Json
     Assert-True ($sent.local.Count -eq 1 -and $sent.local[0].n -eq 30) 'cutover date included in local totals'
+    # An existing unverified replacement can retry once on its next chat.
+    # The earlier device pin and the raw session name must never be uploaded.
+    $enrollment.PSObject.Properties.Remove('pin')
+    [IO.File]::WriteAllText("$data\device.bin",((ConvertTo-SecureString ($enrollment|ConvertTo-Json -Compress) -AsPlainText -Force)|ConvertFrom-SecureString))
+    $env:CODEX_THREAD_ID='old-session'
+    Set-Content "$homeDir\local.mjs" 'console.log(JSON.stringify({state:"unverified",local:[]}))'
+    [IO.File]::Delete("$data\state.json")
+    & $app
+    $calls=$mock.calls
+    $pendingState=Get-Content "$data\state.json" -Raw|ConvertFrom-Json
+    Assert-True ($pendingState.status -eq 'unverified' -and $pendingState.next -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -and $pendingState.probe -cmatch '^[a-f0-9]{64}$') 'remember a private probe after an unverified session'
+    & $app
+    Assert-True ($calls -eq $mock.calls) 'same unverified chat remains throttled'
+    $env:CODEX_THREAD_ID='new-session'
+    & $app pause
+    & $app
+    Assert-True ($calls -eq $mock.calls) 'paused devices never probe a new chat'
+    & $app resume
+    Set-Content "$homeDir\local.mjs" $originalScanner.Replace('2026-12-01','2026-12-02')
+    & $app
+    $after=Get-Content -LiteralPath "$data\state.json" -Raw|ConvertFrom-Json
+    Assert-True ($mock.calls -eq $calls+1 -and $after.status -eq 'sent' -and !$after.probe) 'a new chat can verify the replacement during cooldown'
+    Assert-True (($mock.messages[-1]|ConvertFrom-Json).coveredFrom -eq '2026-12-02' -and ($mock.messages -join '') -notmatch 'old-session|new-session|probe|previousPin') 'date scope only, never a session name or fingerprint'
+    $env:CODEX_THREAD_ID='another-session'
+    & $app
+    Assert-True ($mock.calls -eq $calls+1) 'a successful collection retains its original cooldown'
+    $env:CODEX_THREAD_ID=$savedThread
     & $app identify
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).mask -eq 'de***@example.invalid') 'opt-in masking'
     [IO.File]::Delete("$data\state.json")
@@ -156,6 +193,12 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).state -eq 'off') 'identity opt out'
     & $app forget
     Assert-True (!(Test-Path "$data\device.bin")) 'forget'
+    $mock.replacement=$true
+    $testMail='demo@example.invalid'
+    & $app bind
+    $fresh=([Net.NetworkCredential]::new('',(Get-Content -LiteralPath "$data\device.bin" -Raw|ConvertTo-SecureString)).Password)|ConvertFrom-Json
+    Assert-True ($fresh.boundAt -gt 0 -and !$fresh.pin) 'server-designated replacement starts without a verified session'
+    & $app forget
     # Replace the two trusted origins only on this disposable, offline test copy.
     function Get-TestDigest([string]$s){
         [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).ToLowerInvariant()
@@ -260,6 +303,7 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     Assert-True ($first.raw -notmatch 'demo@|email|binding|proof' -and $first.obj.days.Count -eq 1 -and (Get-TestDigest ($first.proof.Substring(7))) -eq $issued.obj.device -and $first.proof -ne $issued.proof) 'separate device key matches digest and usage excludes email'
     & $app forget
 }finally{
+    $env:CODEX_THREAD_ID=$savedThread
     $env:LOCALAPPDATA=$original
     if(Test-Path -LiteralPath $homeDir){
         $actual=(Resolve-Path -LiteralPath $homeDir).Path

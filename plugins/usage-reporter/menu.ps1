@@ -25,12 +25,15 @@ while($true){
     if(Test-Path -LiteralPath $stateFile){
         $info=Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
         Write-Host "  $($labels[$info.status])    $($info.time)"
+        if($info.status -eq 'unverified'){Write-Host '  请使用工作账号新建对话，旧对话可能属于其他账号。'}
+        if($info.status -eq 'local-error'){Write-Host '  请检查 Codex 桌面运行环境和会话目录是否可读。'}
         if($info.official){
             $v=$info.official
             Write-Host "  官方用量 · $($v.date) · $($v.plan)"
             Write-Host "  当日 Token    $(Show-TokenCount $v.today)"
             Write-Host "  本月已知合计  $(Show-TokenCount $v.monthKnown)    已返回 $($v.reportedDays) 天"
-            Write-Host '  日期按官方记录显示，缺失的日期不计入合计。'
+            Write-Host '  日期按官方记录显示，缺失的日期不计入合计。团队看板另按换绑日期筛选。'
+            if($null -ne $v.windowUsedPct){Write-Host "  主窗口上次采样已用 $($v.windowUsedPct)%"}
         }
     }else{Write-Host '  请审核 SessionStart 和 Stop，然后新开一次 Codex 会话。'}
     if(Test-Path -LiteralPath (Join-Path $folder 'paused')){Write-Host '  当前已暂停' -ForegroundColor Yellow}
