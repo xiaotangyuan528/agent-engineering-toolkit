@@ -11,7 +11,7 @@ Install plugins independently from the `agent-engineering-toolkit` Codex marketp
 
 ### Usage Reporter for Windows
 
-Send [the shared installation link](https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md) to Codex and ask it to install the plugin. Confirm the collection scope and the Windows scheduled task once. On unbound devices the public link keeps summaries local. Existing installations should use the verified installer's `-Uninstall` first to remove the old task and plugin while retaining enrollment. To join a team, use the owner's link. The application sends your Codex sign-in email for review. After approval, the first successful binding triggers a sample. Windows staggers later samples once a day, without chat hooks.
+For local use, follow the [Windows installation guide](INSTALL-USAGE.md). To join a team, send the owner's full installation instruction to Codex. This action enables one daily Windows task. The installer backs up existing state and removes only the old reporter and its matching task. New members apply with their Codex sign-in email. Usage reporting starts on the first approved binding. No chat hooks are required.
 
 ## Software Technical Docs Assistant
 

@@ -1,5 +1,6 @@
-# The only setup entry is an interactive, default-No confirmation. No unattended
-# switch can grant permission. The authorization is tied to one install and team.
+# A member's explicit team installation enables daily sampling. A marketplace
+# listing, menu launch or passive upgrade never provisions a scheduled task.
+# A local grant pins the installed code, Windows profile and team destination.
 function Get-MeterBundleHash {
     $names=@('.codex-plugin/plugin.json','cadence.ps1','collect.ps1','delivery.ps1','dispatch.ps1','local.mjs','menu.ps1','outbox.mjs','report.ps1','schedule.ps1','usage.cmd')
     $root=Get-Item -LiteralPath $PSScriptRoot -Force
@@ -99,43 +100,6 @@ function Disable-MeterSchedule {
     $task=Get-MeterTask $owner
     if($task){Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop}
 }
-function Confirm-MeterSchedule([string]$timeText){
-    if(![Environment]::UserInteractive){throw 'Open usage.cmd from your Windows desktop.'}
-    Add-Type -AssemblyName System.Windows.Forms
-    $intro='仅在本机保存官方用量摘要，不会申请团队或上传。'
-    $scope=''
-    if((Test-Path -LiteralPath $device) -or (Test-Path -LiteralPath $join)){
-        if(Test-Path -LiteralPath $device){
-            $boundDevice=Get-SecretFile $device
-            $intro="沿用已绑定的团队和账号。上报至 $($boundDevice.url)"
-            $groups=$boundDevice.sourceSince -or (Test-DefaultSourceScope $boundDevice)
-        }else{
-            $request=Get-SecretFile $join
-            $intro="向 $(Get-TeamOrigin $request.link) 提交 Codex 完整登录邮箱和随机设备密钥摘要。管理员批准前不上传用量。"
-            $groups=!$request.noSources
-        }
-        $scope="上报最多 90 条官方每日用量和近 31 天同账号本机日统计、套餐、主窗口使用率、采集时间、覆盖状态及版本。可能包含接入前历史。"
-        if($groups){$scope+="按 OpenAI、Custom、其他、未知来源汇总分类依据、条数及输入、输出、缓存数。换绑后只补算可核实的新账号数据。分类最多保留 800 天。"}
-        else{$scope+="保留原有来源设置，不开启全来源。"}
-        if($boundDevice.identify){$scope+='沿用已开启的脱敏邮箱识别。'}
-    }
-    $message=@"
-$intro
-
-$scope
-不上传对话、代码、路径、服务网址或 Codex 登录凭证。
-
-确认后，在当前 Windows 用户下创建可见的“Codex Team Usage”计划任务。首次绑定成功后采集一次，以后每天北京时间 $timeText 起随机延迟最多 15 分钟。错过时可在登录或唤醒后补跑。当天已采集则不重复查官方用量。
-
-可在 usage.cmd 选 3 暂停并移除任务，选 7 清除绑定。选择“否”不启用。
-
-是否同意并启用？
-"@
-    $reply=[Windows.Forms.MessageBox]::Show($message,'Codex 团队用量统计 · 确认启用',
-        [Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Information,
-        [Windows.Forms.MessageBoxDefaultButton]::Button2,[Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly)
-    return ($reply -eq [Windows.Forms.DialogResult]::Yes)
-}
 function Enable-MeterSchedule {
     $owner=Get-MeterTaskOwner
     $existing=Get-MeterTask $owner
@@ -150,10 +114,7 @@ function Enable-MeterSchedule {
     $bundle=Get-MeterBundleHash
     $secs=Get-MeterSlot $seed (Get-MeterDay (Get-MeterClock))
     $timeText=[DateTimeOffset]::FromUnixTimeSeconds($secs).ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm:ss')
-    if(!(Confirm-MeterSchedule $timeText)){
-        Write-Host '未启用。稍后可打开 usage.cmd 继续。'
-        return $false
-    }
+    Write-Host "正在为当前 Windows 用户启用每日错峰统计。计划任务 $($owner.name) ，可用 usage.cmd 选 3 暂停并移除。"
     if($bundle -cne (Get-MeterBundleHash) -or $scope -cne (Get-MeterConsentScope)){throw 'Installation changed'}
     $definition=New-MeterTaskDefinition $owner $seed
     $existing=Get-MeterTask $owner

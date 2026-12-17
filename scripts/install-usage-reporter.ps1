@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.10.0'
-$bundleSha = '4752beb885a6f8fc1d9e45f6319287139ec891966551a80de8b33065eabd6887'
+$version = '0.10.1'
+$bundleSha = '726a824652ed116c4e547f33550549bb83c44885944e84965f2968292f262fec'
 if ($Uninstall -and ($InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Run -Uninstall separately.' }
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
@@ -26,11 +26,12 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
         (Test-Path -LiteralPath (Join-Path $storage 'outbox-v1.sqlite'))) {
         throw 'An upload without a corresponding device was found. Review local settings before joining.'
     } else {
-        Write-Output "已选择团队安装。本人确认一次采集范围和 Windows 计划任务后，插件将自动向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
+        Write-Output "已选择团队安装。安装后启用 Windows 每日统计，首次申请会向 $origin 提交完整的 Codex 登录邮箱和随机设备凭据摘要。"
         Write-Output '管理员批准后才上报最多 90 条官方每日 Token、近 31 天同账号本机用量、套餐、窗口使用率、采集状态和时间。可能包含接入前历史。可从 usage.cmd 暂停或撤回待审申请。默认按 OpenAI、Custom、其他和未知来源分类补算，usage.cmd 选 9 可关闭。'
     }
 }
 if (!$Uninstall -and ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin')))) {
+    if (!$InstallOnly) { Write-Output '团队安装将为当前 Windows 用户启用可见的每日计划任务，使用普通权限，关机时不唤醒电脑。可随时用 usage.cmd 选 3 暂停并移除任务。' }
     Write-Output '绑定成功后首次采集，以后按北京时间每天 09:00 至 16:00 错峰采一次。电脑错过时，登录或唤醒后可补跑。断网补发沿用原记录。'
     Write-Output '本团队默认按日上报近 31 天同账号的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。发生换绑时仅从换绑时刻起补算。'
     Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
@@ -198,6 +199,12 @@ function Remove-ReporterSchedule {
         Write-Output '已移除本用户的 Codex Team Usage 定时任务。'
     } else { Write-Output '未发现本插件的 Windows 定时任务。' }
 }
+function Remove-ReporterPackage {
+    $null = Read-CodexPluginData -Arguments @('remove',$plugin)
+    $left = @((Read-CodexPluginData -Arguments @('list','--marketplace',$market)).installed |
+        Where-Object { $_.pluginId -ceq $plugin })
+    if ($left.Count) { throw '统计插件未完全移除，请稍后重试。' }
+}
 function Remove-ReporterInstallation {
     $current = @()
     if (@($registeredMarkets | Where-Object { $_.name -ceq $market }).Count) {
@@ -214,12 +221,7 @@ function Remove-ReporterInstallation {
             catch { throw '统计正在运行。请稍后再卸载。' }
         }
         Remove-ReporterSchedule
-        if ($current.Count) {
-            $null = Read-CodexPluginData -Arguments @('remove',$plugin)
-            $left = @((Read-CodexPluginData -Arguments @('list','--marketplace',$market)).installed |
-                Where-Object { $_.pluginId -ceq $plugin })
-            if ($left.Count) { throw '统计插件未完全移除，请稍后重试。' }
-        }
+        if ($current.Count) { Remove-ReporterPackage }
         Write-Output '统计插件已卸载。保留原绑定、待传数据、暂停设置和当天采集记录，未移除其他插件。'
     } finally {
         if ($guard) { $guard.Dispose() }
@@ -288,11 +290,17 @@ $catalog = if (@($registeredMarkets | Where-Object { $_.name -ceq $market }).Cou
     Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
 } else { @{installed=@();available=@()} }
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cne $version))) {
-    throw '请先用已校验的同一安装脚本单独运行 -Uninstall，保留原绑定并移除统计插件及其计划任务，然后安装最新版。'
+if ($installed.Count -gt 1 -or ($installed.Count -and !$installed[0].enabled)) {
+    throw '已停用或存在多份统计插件。安装器不会擅自启用，请先检查插件列表。'
 }
-$changing = !$installed.Count
-if ($installed.Count) { Assert-MeterSource $installed[0] }
+if ($installed.Count) {
+    Assert-MeterSource $installed[0]
+    $previousVersion = [string]$installed[0].version
+    if ($previousVersion -cnotmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$' -or [version]$previousVersion -gt [version]$version) {
+        throw '无法识别现有版本或已安装更新版本，不执行降级。'
+    }
+}
+$changing = !$installed.Count -or $previousVersion -cne $version
 $sourceFolder = if ($retire) { $previousFolder } else { $storage }
 if (Test-Path -LiteralPath $sourceFolder) {
     Assert-MeterDirectory $sourceFolder
@@ -336,8 +344,15 @@ if ($changing) {
     Assert-MeterSource $found[0]
     Test-ReporterBundle $found[0].source.path
     if ($dataGate) {
-        $from = if ($retire) { 'team-meter' } else { 'existing-storage' }
+        $from = if ($retire) { 'team-meter' } elseif ($installed.Count) { $previousVersion } else { 'existing-storage' }
         Save-MeterRecovery $sourceFolder $from
+    }
+    # Validate the new source and back up state before taking the old package
+    # offline. The same exclusive gate covers cleanup, removal and reinstallation.
+    if ($installed.Count -or $dataGate) { Remove-ReporterSchedule }
+    if ($installed.Count) {
+        Remove-ReporterPackage
+        Write-Output '原统计插件已卸载。保留原绑定、暂停设置与待传记录。'
     }
     $installedResult = Read-CodexPluginData -Arguments @('add',$plugin)
     if ($installedResult.pluginId -cne $plugin -or $installedResult.version -cne $version) { throw 'Install result mismatch.' }
@@ -373,30 +388,34 @@ if ($retire) {
     if (!(Test-Path -LiteralPath (Join-Path $storage 'device.bin') -PathType Leaf)) {
         throw 'Check migrated enrollment before enabling daily reporting.'
     }
-    Write-Output '已迁移原设备绑定、上报状态和暂停设置。无需再次申请。请本人确认 Windows 定时运行。'
+    Write-Output '已迁移原设备绑定、上报状态和暂停设置。无需再次申请。'
 }
 if ($progressRecord) { Write-UpgradeStep 'verified' }
 if ($dataGate) { $dataGate.Dispose(); $dataGate = $null }
 Write-Output "Installed and verified $plugin $version"
 if ($TeamLink -and !$bound) {
     & (Join-Path $cache 'report.ps1') -Mode prepare -TeamLink $TeamLink
-    Write-Output '团队接入已配置。安装器未读取账号或发送申请。本人确认定时采集后自动申请。'
+    Write-Output '团队接入已配置。启用后自动提交申请。'
     if (Test-Path -LiteralPath (Join-Path $storage 'paused')) { Write-Output '先前已暂停。本人在 usage.cmd 中选择恢复后才会申请。' }
 } else {
     Write-Output 'No account data was read or sent by this installer. No team settings were added.'
 }
 if (Test-Path -LiteralPath (Join-Path $storage 'device.bin')) {
-    Write-Output '已保留原绑定。本团队默认补算全来源，无需重新申请。请核对定时采集范围。'
+    Write-Output '已保留原绑定。本团队默认补算全来源，无需重新申请。仍使用原来的团队和既有设置。'
 }
 Write-Output "Optional local controls: $(Join-Path $cache 'usage.cmd')"
 if ($InstallOnly) {
-    Write-Output '仅完成安装校验。尚未启动任何新任务。请成员本人打开上面的 usage.cmd 确认启用。'
+    Write-Output '仅完成安装校验，未启动任何新任务。'
 } elseif (Test-Path -LiteralPath (Join-Path $storage 'paused')) {
     Write-Output '保留原暂停设置。可由成员本人在 usage.cmd 选 4 恢复。'
+} elseif (!$TeamLink -and !(Test-Path -LiteralPath (Join-Path $storage 'device.bin'))) {
+    Write-Output '公开安装未启用定时或提交申请。可以在 usage.cmd 选 4 开启本机统计。'
 } else {
     & (Join-Path $cache 'report.ps1') -Mode setup
     $display = Join-Path $storage 'state.json'
-    if (Test-Path -LiteralPath (Join-Path $storage 'consent.bin')) {
+    if (!(Test-Path -LiteralPath (Join-Path $storage 'consent.bin'))) {
+        throw '尚未启用。请检查 Windows 计划任务权限和暂停状态。'
+    } else {
         if (Test-Path -LiteralPath $display) {
             $status = (Get-Content -Raw -LiteralPath $display | ConvertFrom-Json).status
             Write-Output "本机最新状态 $status 。待审时，管理员批准后下次定时检查自动采集，也可打开 usage.cmd 选 1 立即检查审批。"

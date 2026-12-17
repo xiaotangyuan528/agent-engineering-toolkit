@@ -1,5 +1,10 @@
 # Changelog
 
+## Usage Reporter 0.10.1
+
+- Treat a member’s explicit team installation request as the action to enable daily Windows reporting. Remove the extra plugin dialog. Keep paused members paused.
+- Check the replacement first, preserve state, retire the previous plugin and task, then install the current version in one command. Public installation on an unbound device stays local.
+
 ## Usage Reporter 0.10.0
 
 - Remove both chat hooks. Ask the member to confirm a visible, limited Windows task once. Pause revokes the permission and removes that task.

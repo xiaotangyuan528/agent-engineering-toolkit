@@ -60,8 +60,7 @@ try{
     if($lib -match '(?:Get|Set|Register|Unregister)-ScheduledTask\b'){throw 'Unmocked scheduler access'}
     $lib=$lib.Replace('$PSScriptRoot','$cache')
     . ([scriptblock]::Create($lib))
-    $mock=@{consent=$false;prompts=0;added=0;updated=0;removed=0;existing=$null}
-    function Confirm-MeterSchedule($time){$mock.prompts++;return $mock.consent}
+    $mock=@{added=0;updated=0;removed=0;existing=$null}
     function Get-SyntheticMeterTask($TaskPath,$ErrorAction){if($mock.existing){$mock.existing}}
     function Register-SyntheticMeterTask($TaskName,$TaskPath,$InputObject,$ErrorAction){
         if($mock.existing -or $TaskName -cne $who.name -or $TaskPath -ne '\'){throw 'Wrong registration'}
@@ -81,10 +80,9 @@ try{
         $mock.removed++
         $mock.existing=$null
     }
-    Assert-Result (!(Enable-MeterSchedule) -and !$mock.added -and !(Get-MeterPermit)) 'No leaves no task or grant'
-    $mock.consent=$true
-    Assert-Result ((Enable-MeterSchedule) -and $mock.added -eq 1 -and (Get-MeterPermit)) 'Yes binds the matching installation once'
-    Assert-Result (!(Enable-MeterSchedule) -and !$mock.updated -and $mock.prompts -eq 2) 'same build reinstall is idempotent'
+    Assert-Result (!$mock.added -and !(Get-MeterPermit) -and $lib -notmatch 'MessageBox|Read-Host|Confirm-MeterSchedule') 'no UI prompt, no activation before the install action'
+    Assert-Result ((Enable-MeterSchedule) -and $mock.added -eq 1 -and (Get-MeterPermit)) 'team installation enables one matching task'
+    Assert-Result (!(Enable-MeterSchedule) -and !$mock.updated) 'same build reinstall is idempotent'
     $env:CODEX_HOME=$testRoot
     Assert-Result (!(Get-MeterPermit)) 'profile swap invalidates consent'
     $env:CODEX_HOME=$homeDir

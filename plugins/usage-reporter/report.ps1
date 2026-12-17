@@ -219,7 +219,7 @@ if($Mode -eq 'status'){
         $defaultSources=Test-DefaultSourceScope $identityDevice
         "Source groups: $([bool]($identityDevice.groupSince -or $defaultSources))"
         "All source categories: $([bool]($identityDevice.sourceSince -or $defaultSources))"
-        if($defaultSources){Write-Host '  此团队默认启用全来源分组。本人确认并核实账号后补算近 31 天。'}
+        if($defaultSources){Write-Host '  此团队默认启用全来源分组。核实账号后补算近 31 天。'}
         if($identityDevice.sourceSince){
             $first=[DateTimeOffset]::FromUnixTimeMilliseconds([long]$identityDevice.sourceSince).ToOffset([TimeSpan]::FromHours(8))
             Write-Host "  全来源分组起点（北京时间） $($first.ToString('yyyy-MM-dd HH:mm:ss'))"
@@ -308,6 +308,7 @@ try{
         if($Mode -eq 'pause'){Write-Host '已暂停，已移除本用户的统计任务。';return}
     }
     if($Mode -in 'setup','resume'){
+        if($Mode -eq 'setup' -and (Test-Path -LiteralPath $paused)){return}
         if(Test-Path -LiteralPath $legacy){throw 'Check legacy enrollment'}
         if(!(Enable-MeterSchedule)){return}
         $Mode='run'
@@ -316,7 +317,7 @@ try{
         if((Test-Path -LiteralPath $paused) -or (Test-Path -LiteralPath $legacy)){return}
         $permit=Get-MeterPermit
         if(!$permit){
-            if($Mode -ne 'run'){throw 'Open usage.cmd and confirm setup first.'}
+            if($Mode -ne 'run'){throw 'Use the team installer to enable daily reporting.'}
             # Do not overwrite a previous receipt or the v0.9.0 upgrade marker.
             if(!(Test-Path -LiteralPath $state)){Mark-State 'waiting-for-consent' 0}
             return
@@ -326,7 +327,7 @@ try{
         $identityDevice=Get-SecretFile
         if($Mode -eq 'identify'){
             $account=Read-ApprovedUsage -IdentityOnly
-            if(!$account){throw 'Open usage.cmd and confirm setup first.'}
+            if(!$account){throw 'Use the team installer to enable daily reporting.'}
             $email=$account.email
             if((Hash-Value "$($identityDevice.key)|$($email.ToLowerInvariant())") -ne $identityDevice.binding){throw 'Account changed'}
             $label=Mask-Account $email
@@ -389,7 +390,7 @@ try{
         $url=(Read-Host '团队提供的 HTTPS 中转地址 (workers.dev)').Trim().TrimEnd('/')
         if($url -notmatch '^https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$'){throw 'Invalid workers.dev URL'}
         $account=Read-ApprovedUsage -IdentityOnly
-        if(!$account){throw 'Open usage.cmd and confirm setup first.'}
+        if(!$account){throw 'Use the team installer to enable daily reporting.'}
         $email=$account.email
         $plan=$account.plan
         if(Test-TeamRelay $url){
@@ -608,7 +609,7 @@ try{
         throw '请在当前 Windows 用户下检查任务计划程序权限、任务名称和插件文件。可用 usage.cmd 重试。'
     }
     if($Mode -ne 'run'){
-        if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Open usage.cmd and confirm setup first.','A different Windows task uses this name. No task was changed.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}
+        if($_.Exception.Message -in 'Unrecognized team site.','Invalid team link.','Review the previous team request in usage.cmd first.','Withdrawal pending. Stay paused and retry when online.','Use the team installer to enable daily reporting.','A different Windows task uses this name. No task was changed.','Already bound. Keep the existing enrollment.','Identity removal is pending. Retry hide when online before forgetting.'){throw}
         throw 'Operation failed. Check your sign-in, code, network and endpoint.'
     }
     if(!$stage){$stage='check-local-state'}
