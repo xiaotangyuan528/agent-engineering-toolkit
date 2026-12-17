@@ -60,7 +60,7 @@ async function header(entry){
   const e=JSON.parse(line.replace(/^\uFEFF/,''))
   if(e.type!=='session_meta'||!nonempty(e.payload?.id))break
   const m=e.payload
-  return {entry,id:m.id,identity:fingerprint(m)}
+  return {entry,id:m.id,identity:fingerprint(m),created:Date.parse(m.timestamp)}
  }
  throw Error('Missing rollout header')
 }
@@ -224,15 +224,21 @@ function reconcile(page,seen,mirrors,fallback,add,issues){
  for(const e of events)if(!e.matched&&!fallback.has(e.key))fallback.set(e.key,e)
 }
 
-export async function scan(root,thread,pin,now=Date.now()){
+export async function scan(root,thread,pin,now=Date.now(),boundAt=0,previousPin=''){
  const from=day(now-30*86400000),to=day(now)
  const issues={read:false,days:new Set()}
  const none=state=>({state,local:[]})
+ // Only a thread created under the replacement binding can establish
+ // a new pin. A resumed conversation can still have the old creator.
+ if(!count(boundAt)||boundAt>now||pin&&pin===previousPin)return none('unverified')
  const pages=[],anchors=new Set()
  for(const entry of files(root,thread,now,issues)){
   try{
    const page=await header(entry)
-   if(page.id===thread&&page.identity)anchors.add(page.identity)
+   if(page.id===thread&&page.identity){
+    if(page.identity===previousPin||!pin&&boundAt&&!(page.created>=boundAt&&page.created<=now))return none('unverified')
+    anchors.add(page.identity)
+   }
    pages.push(page)
   }catch{issues.read=true}
  }
@@ -275,6 +281,6 @@ export async function scan(root,thread,pin,now=Date.now()){
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  try{
   const root=process.env.CODEX_HOME||path.join(os.homedir(),'.codex')
-  console.log(JSON.stringify(await scan(root,process.env.METER_THREAD,process.env.METER_PIN)))
+  console.log(JSON.stringify(await scan(root,process.env.METER_THREAD,process.env.METER_PIN,Date.now(),Number(process.env.METER_BOUND_AT||0),process.env.METER_PREVIOUS_PIN)))
  }catch{console.log(JSON.stringify({state:'local-error',local:[]}))}
 }

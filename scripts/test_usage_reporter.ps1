@@ -14,7 +14,20 @@ try{
     $app="$homeDir\report.ps1"
     'console.log(JSON.stringify({state:"ok",identity:"test",local:[{d:"2026-12-01",n:30,i:25,c:15,o:5}]}))'|Set-Content "$homeDir\local.mjs"
     $data="$homeDir\TeamCodexReporterToolkit"
+    $previous=Join-Path $homeDir 'TeamCodexReporter'
+    [void][IO.Directory]::CreateDirectory($previous)
+    $oldDevice=Join-Path $previous 'device.bin'
+    [IO.File]::WriteAllText($oldDevice,'test fixture')
+    & $app run
+    Assert-True (!(Test-Path -LiteralPath $data) -and [IO.File]::ReadAllText($oldDevice) -ceq 'test fixture') 'background hook leaves migration destination free'
+    [IO.File]::Delete($oldDevice)
+    [IO.Directory]::Delete($previous,$false)
     $collector=Get-Content -Raw -LiteralPath "$plugin\collect.ps1"
+    . ([scriptblock]::Create($collector.Substring(0,$collector.IndexOf('$package = Get-AppxPackage'))))
+    Assert-True ((Get-MeterPlan 'plus') -eq 'plus' -and (Get-MeterPlan 'pro') -eq 'pro' -and (Get-MeterPlan 'prolite') -eq 'pro') 'individual plans use Codex display groups'
+    $rejected=$false
+    try{Get-MeterPlan 'self_serve_business_prolite'}catch{$rejected=$true}
+    Assert-True $rejected 'do not map business plans to individual Pro'
     $guard=$collector.Substring($collector.IndexOf('    $hooks = '),$collector.IndexOf('    $account = ')-$collector.IndexOf('    $hooks = '))
     $sampleCollector=@'
 $listed=@{data=@(@{hooks=$probeHooks})}
@@ -115,6 +128,24 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
         Assert-True ($sent.coverage -eq $quality -and $sent.local.Count -eq $expectedCount -and $sent.state -ne 'ok' -and (Get-Content "$data\state.json"|ConvertFrom-Json).status -eq $quality) "distinguish $quality"
     }
     Set-Content "$homeDir\local.mjs" $originalScanner
+    $enrollment=([Net.NetworkCredential]::new('',(Get-Content -LiteralPath "$data\device.bin" -Raw|ConvertTo-SecureString)).Password)|ConvertFrom-Json
+    $enrollment|Add-Member -NotePropertyName boundAt -NotePropertyValue ([DateTimeOffset]::Parse('2026-12-02T00:05:00+08:00').ToUnixTimeMilliseconds())
+    $enrollment|Add-Member -NotePropertyName previousPin -NotePropertyValue ('a'*64)
+    $serialized=$enrollment|ConvertTo-Json -Compress
+    [IO.File]::WriteAllText("$data\device.bin",((ConvertTo-SecureString $serialized -AsPlainText -Force)|ConvertFrom-SecureString))
+    $queued=@{t=1796255999000;days=@(@{d='2026-12-01';n=456});local=@(@{d='2026-12-01';n=88;i=80;o=8;c=2})}
+    $queued|ConvertTo-Json -Depth 6|Set-Content "$data\pending.json"
+    [IO.File]::Delete("$data\state.json")
+    & $app
+    $sent=$mock.messages[-1]|ConvertFrom-Json
+    Assert-True ($sent.days.Count -eq 1 -and $sent.days[0].d -eq '2026-12-02' -and $sent.days[0].at -eq $sent.t -and !$sent.officialRead) 'only post-change official readings with real timestamps'
+    Assert-True ($sent.local.Count -eq 0 -and $sent.coverage -eq 'empty' -and $sent.state -eq 'unverified') 'pre-change observations never overwrite local totals'
+    Assert-True ($mock.messages[-1] -notmatch 'boundAt|previousPin|key|binding|email') 'account change settings stay on device'
+    Set-Content "$homeDir\local.mjs" $originalScanner.Replace('2026-12-01','2026-12-02')
+    [IO.File]::Delete("$data\state.json")
+    & $app
+    $sent=$mock.messages[-1]|ConvertFrom-Json
+    Assert-True ($sent.local.Count -eq 1 -and $sent.local[0].n -eq 30) 'cutover date included in local totals'
     & $app identify
     Assert-True (($mock.messages[-1]|ConvertFrom-Json).mask -eq 'de***@example.invalid') 'opt-in masking'
     [IO.File]::Delete("$data\state.json")

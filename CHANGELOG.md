@@ -1,5 +1,12 @@
 # Changelog
 
+## Usage Reporter 0.7.0
+
+- Support ProLite accounts under the Pro display name. Check the underlying plan again before reporting.
+- Protect earlier daily totals when a member changes accounts. Require a new conversation to establish the replacement identity and deduplicate long responses.
+- Preserve enrollment, pause state and pending uploads on upgrades from 0.6.0. Allow an explicit migration from the earlier team-meter installation without a second application.
+- Check the requested marketplace independently of other plugin catalogs. Review both hooks after installation.
+
 ## Usage Reporter 0.6.0
 
 - Read Zstandard archives, reconcile per-response records with token counters, and exclude inherited requests in child threads.

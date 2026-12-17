@@ -1,14 +1,14 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([string]$TeamLink)
+param([string]$TeamLink,[switch]$MigrateLegacy)
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Windows.' }
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.6.0'
-$bundleSha = '9ec108a39a0760cdb0725a59edccabd411715b7ad750305eb6d80f192614f7b5'
+$version = '0.7.0'
+$bundleSha = '633b83026b2528324d6429e2abb1d9fc21e54861eaacc0af89826c826cc5cda9'
 $bound = $false
 if ($PSBoundParameters.ContainsKey('TeamLink')) {
     if ($TeamLink -cnotmatch '\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/join/[0-9a-f]{32}\z') { throw 'Invalid team installation link.' }
@@ -16,7 +16,8 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
     $pin = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($origin))).ToLowerInvariant()
     if ($pin -cne 'bab5c075a6c488509327b1c337af52b822ebb09f3324700a3da1d28e6ed9b14c') { throw 'Unrecognized team site.' }
     $storage = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
-    $bound = Test-Path -LiteralPath (Join-Path $storage 'device.bin')
+    $bound = (Test-Path -LiteralPath (Join-Path $storage 'device.bin') -PathType Leaf) -or
+        ($MigrateLegacy -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin') -PathType Leaf))
     if ($bound) {
         Write-Output '已检测到团队绑定。仅校验和升级插件，保留原设备、待传统计和暂停状态，不申请新团队。'
     } elseif (Test-Path -LiteralPath (Join-Path $storage 'pending.json')) {
@@ -59,17 +60,58 @@ function Test-ReporterBundle([string]$Root) {
     }
 }
 
-$catalog = Read-CodexPluginData -Arguments @('list','--available')
-if (@($catalog.installed | Where-Object { $_.name -eq 'usage-reporter' -and $_.pluginId -ne $plugin }).Count -or
-    (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'))) {
-    throw 'Legacy reporter detected. Keep the existing enrollment. Do not run two reporters.'
+$legacyName = 'usage-reporter@team-meter'
+$previousFolder = Join-Path $env:LOCALAPPDATA 'TeamCodexReporter'
+$storage = Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
+$registeredMarkets = @((Read-CodexPluginData -Arguments @('marketplace','list')).marketplaces)
+$oldMarkets = @($registeredMarkets | Where-Object { $_.name -ceq 'team-meter' })
+$oldPlugins = @()
+if ($oldMarkets.Count) {
+    $oldPlugins = @((Read-CodexPluginData -Arguments @('list','--marketplace','team-meter')).installed |
+        Where-Object { $_.pluginId -ceq $legacyName })
 }
+$moveState = Test-Path -LiteralPath (Join-Path $previousFolder 'device.bin') -PathType Leaf
+$retire = $moveState -or $oldPlugins.Count
+if ($retire -and !$MigrateLegacy) {
+    throw 'Earlier team-meter installation found. Use -MigrateLegacy only after the member requests migration. Do not clear the binding.'
+}
+if ($retire) {
+    if ($oldPlugins.Count -gt 1 -or ($oldPlugins.Count -and !$oldPlugins[0].enabled)) {
+        throw 'Review the disabled or duplicate reporter before migration.'
+    }
+    if (!$moveState -or (Test-Path -LiteralPath $storage)) {
+        throw 'Expected one earlier enrollment and no destination folder. Both folders were left unchanged.'
+    }
+    $base = (Resolve-Path -LiteralPath $env:LOCALAPPDATA).ProviderPath
+    $previousFolder = (Resolve-Path -LiteralPath $previousFolder).ProviderPath
+    $storage = [IO.Path]::GetFullPath($storage)
+    if ($previousFolder -ine (Join-Path $base 'TeamCodexReporter') -or
+        $storage -ine (Join-Path $base 'TeamCodexReporterToolkit') -or
+        (Get-Item -Force -LiteralPath $previousFolder).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Unexpected reporter storage location.'
+    }
+    $allowed = @('device.bin','state.json','pending.json','gate','paused')
+    foreach ($file in Get-ChildItem -Force -LiteralPath $previousFolder) {
+        if ($file.PSIsContainer -or $file.Name -notin $allowed -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Review pending changes or unexpected files in the previous enrollment folder.'
+        }
+    }
+    if ($oldMarkets.Count) {
+        $oldCatalog = Read-CodexPluginData -Arguments @('list','--marketplace','team-meter','--available')
+        $other = @(@($oldCatalog.installed)+@($oldCatalog.available) | Where-Object { $_ -and $_.pluginId -ne $legacyName })
+        if ($oldMarkets.Count -ne 1 -or $other.Count) { throw 'The old marketplace contains other plugins. Review it first.' }
+    }
+    $bound = $true
+}
+# Do not wait for unrelated remote marketplace catalogs to answer.
+$catalog = Read-CodexPluginData -Arguments @('list','--marketplace',$market,'--available')
 $installed = @($catalog.installed | Where-Object { $_.pluginId -ceq $plugin })
-if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1')))) {
+if ($installed.Count -gt 1 -or ($installed.Count -and (!$installed[0].enabled -or $installed[0].version -cnotin @($version,'0.4.0','0.5.0','0.5.1','0.6.0')))) {
     throw 'Existing plugin disabled or version differs. Ask the member before making any change.'
 }
 if (!$installed.Count -or $installed[0].version -cne $version) {
-    $registered = @((Read-CodexPluginData -Arguments @('marketplace','list')).marketplaces |
+    $registered = @($registeredMarkets |
         Where-Object { $_.name -ceq $market })
     if (!$registered.Count) {
         $result = Read-CodexPluginData -Arguments @('marketplace','add',$repository)
@@ -109,6 +151,33 @@ $ready = @($after.installed | Where-Object { $_.pluginId -ceq $plugin -and $_.en
 if ($ready.Count -ne 1) { throw 'Codex has not enabled the expected plugin.' }
 $cache = Join-Path $homeDir "plugins\cache\$market\usage-reporter\$version"
 Test-ReporterBundle $cache
+if ($retire) {
+    # Install and verify the successor before retiring the old plugin. The new
+    # hook refuses to run while the earlier device.bin is present. Do not run
+    # the old uninstaller, which also clears the local enrollment.
+    $gate = [IO.File]::Open((Join-Path $previousFolder 'gate'),'OpenOrCreate','ReadWrite','None')
+    try {
+        if ((Test-Path -LiteralPath $storage) -or !(Test-Path -LiteralPath (Join-Path $previousFolder 'device.bin'))) {
+            throw 'Enrollment changed during setup. No storage was replaced.'
+        }
+        if ($oldPlugins.Count) {
+            $null = Read-CodexPluginData -Arguments @('remove',$legacyName)
+            $left = @((Read-CodexPluginData -Arguments @('list','--marketplace','team-meter')).installed |
+                Where-Object { $_.pluginId -ceq $legacyName })
+            if ($left.Count) { throw 'Could not retire the previous reporter. Storage was left intact.' }
+        }
+        if ($oldMarkets.Count) {
+            $null = Read-CodexPluginData -Arguments @('marketplace','remove','team-meter')
+        }
+    } finally { $gate.Dispose() }
+    # Same Windows user, same parent directory. No credential is decrypted or
+    # exported. Directory.Move refuses an existing destination.
+    [IO.Directory]::Move($previousFolder,$storage)
+    if (!(Test-Path -LiteralPath (Join-Path $storage 'device.bin') -PathType Leaf)) {
+        throw 'Check migrated enrollment before enabling the hooks.'
+    }
+    Write-Output '已迁移原设备绑定、上报状态和暂停设置。无需再次申请。请审核新插件的两项 Hook。'
+}
 Write-Output "Installed and verified $plugin $version"
 if ($TeamLink -and !$bound) {
     & (Join-Path $cache 'report.ps1') -Mode prepare -TeamLink $TeamLink

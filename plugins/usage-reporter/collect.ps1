@@ -1,4 +1,14 @@
 $ErrorActionPreference = 'Stop'
+# Codex protocol KnownPlan::ProLite has the display name "Pro". Keep the
+# raw plan for the second read so an account or tier switch still aborts.
+function Get-MeterPlan([string]$PlanType) {
+    switch -CaseSensitive ($PlanType) {
+        'plus' { return 'plus' }
+        'pro' { return 'pro' }
+        'prolite' { return 'pro' }
+        default { throw 'Unsupported account' }
+    }
+}
 $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
 if (!$package) { throw 'Codex desktop package not found' }
 $process = New-Object System.Diagnostics.Process
@@ -28,7 +38,7 @@ function Invoke-CodexRead($number, $method, $parameters) {
 try {
     $started = $process.Start()
     $process.BeginErrorReadLine()
-    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.6.0'};capabilities=@{experimentalApi=$true}}
+    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.7.0'};capabilities=@{experimentalApi=$true}}
     $process.StandardInput.WriteLine('{"method":"initialized"}')
     # Each hook runs independently. Wait for both decisions before accessing usage.
     $listed = Invoke-CodexRead 6 'hooks/list' @{}
@@ -40,9 +50,10 @@ try {
     $account = Invoke-CodexRead 2 'account/read' @{refreshToken=$false}
     if (!$account.account) { throw 'Sign in to Codex first' }
 
-    $plan = $account.account.planType
+    $rawPlan = $account.account.planType
+    $plan = Get-MeterPlan $rawPlan
     $email = $account.account.email
-    if (!$email -or $plan -notin 'plus','pro') {throw 'Unsupported account'}
+    if (!$email) {throw 'Unsupported account'}
     if ($IdentityOnly) { return }
     $officialFailed=$false
     try{$usage = Invoke-CodexRead 3 'account/usage/read' @{}}catch{$usage=$null;$officialFailed=$true}
@@ -51,7 +62,7 @@ try {
     $pct=$null
     try { $pct=(Invoke-CodexRead 4 'account/rateLimits/read' @{}).rateLimits.primary.usedPercent } catch {}
     $again=(Invoke-CodexRead 5 'account/read' @{refreshToken=$false}).account
-    if ($again.email -ne $email -or $again.planType -ne $plan) {throw 'Account changed'}
+    if ($again.email -ne $email -or $again.planType -cne $rawPlan) {throw 'Account changed'}
     $snapshot=@{days=$days;plan=$plan;p=$pct;t=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}
 } finally {
     if ($started -and !$process.HasExited) {

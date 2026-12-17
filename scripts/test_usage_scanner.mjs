@@ -15,7 +15,7 @@ import {test} from 'node:test'
 const settings=(i,route='openai',id=th)=>({timestamp:fileStamp(i),type:'event_msg',payload:{type:'thread_settings_applied',thread_id:id,thread_settings:{model_provider_id:route}}})
 const parent=(i,key,n)=>({...lr(i,key,n),payload:{...lr(i,key,n).payload,thread_id:'parent'}})
 const source=(rows,name='thread.jsonl',folder='sessions')=>({rows,folder,name})
-async function run(input,pin,thread=th){
+async function run(input,pin,thread=th,boundAt=0,previousPin=''){
  const root=mkdtempSync(join(tmpdir(),'meter-usage-')),files=[],dirs=new Set()
  try{
   for(const {rows,name,folder} of input){
@@ -26,7 +26,7 @@ async function run(input,pin,thread=th){
    writeFileSync(file,name.endsWith('.zst')?zstdCompressSync(bytes):bytes);files.push(file)
    utimesSync(file,now/1000,now/1000)
   }
-  return await scan(root,thread,pin,now)
+  return await scan(root,thread,pin,now,boundAt,previousPin)
  }finally{
   for(const file of files)unlinkSync(file)
   for(const dir of dirs)rmdirSync(dir)
@@ -144,4 +144,26 @@ test('slow responses deduplicate by turn and usage even with no matching cumulat
  const gap=Array.from({length:12},()=>({type:'other'}))
  const r=await sample([mt(),start,lr(1,'slow',150),...gap,ev(181,1000,150)])
  assert.equal(sum(r),150)
+})
+test('after a member change a resumed page and the retired identity cannot pin the replacement',async()=>{
+ const change=Date.parse(fileStamp(10)),before=source(base)
+ const fresh=source([mt({timestamp:fileStamp(11),creator_user_id:'replacement'}),ev(12,100,100)])
+ const original=source([mt({timestamp:fileStamp(11)}),ev(12,100,100)])
+ assert.equal((await run([before],null,th,change)).state,'unverified')
+ assert.equal((await run([original],null,th,change,pin)).state,'unverified')
+ const r=await run([fresh],null,th,change,pin)
+ assert.equal(sum(r),100);assert.notEqual(r.identity,pin)
+ assert.equal((await run([before],r.identity,th,change,pin)).state,'unverified')
+ assert.equal((await run([fresh],null,th,now+1,pin)).state,'unverified')
+})
+test('copied counters across Shanghai midnight stay scoped to the account and date',async()=>{
+ const counter=(i,n)=>({timestamp:fileStamp(i),type:'event_msg',payload:{type:'token_count',info:{
+  total_token_usage:{total_tokens:n},last_token_usage:{input_tokens:7,cached_input_tokens:5,output_tokens:3,total_tokens:10}
+ }}})
+ const input=[[th,'A'],[th,'A'],['other','B']].map(([id,account],k)=>source([
+  mt({id,creator_account_id:account}),counter(28740,8000),counter(28740,8000),counter(28800,8010)
+ ],`copy-${k}.jsonl`))
+ const r=await run(input)
+ assert.deepEqual(r.local.map(row=>[row.d,row.n]),[[day,10],['2026-12-15',10]])
+ assert.equal((await run(input,r.identity,'other')).state,'unverified')
 })

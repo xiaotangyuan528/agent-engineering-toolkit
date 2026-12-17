@@ -2,13 +2,15 @@
 param([ValidateSet('run','bind','pause','resume','status','forget','identify','hide','prepare')][string]$Mode='run',[string]$TeamLink)
 $ErrorActionPreference='Stop'
 $dir=Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit'
+$legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
+# Do not create the destination while an older enrollment is being transferred.
+if($Mode -eq 'run' -and (Test-Path -LiteralPath $legacy)){return}
 [void][IO.Directory]::CreateDirectory($dir)
 $state="$dir\state.json"
 $device="$dir\device.bin"
 $join="$dir\team.bin"
 $pending="$dir\pending.json"
 $paused="$dir\paused"
-$legacy=Join-Path $env:LOCALAPPDATA 'TeamCodexReporter\device.bin'
 $summary=$null
 function Save-Json($path,$value){
     [IO.File]::WriteAllText("$path.tmp",($value|ConvertTo-Json -Depth 6 -Compress))
@@ -272,6 +274,8 @@ try{
             try{$env:METER_THREAD=([Console]::In.ReadToEnd()|ConvertFrom-Json).session_id}catch{}
         }
         $env:METER_PIN=$cfg.pin
+        $env:METER_BOUND_AT=$cfg.boundAt
+        $env:METER_PREVIOUS_PIN=$cfg.previousPin
         $nodePath=Join-Path (Split-Path (Split-Path $PSHOME)) 'node\bin\node.exe'
         if(!(Test-Path -LiteralPath $nodePath)){ $nodePath=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source }
         $sample= & $nodePath "$PSScriptRoot\local.mjs" | ConvertFrom-Json
@@ -303,6 +307,32 @@ try{
         $priorDays=@($old.days | Where-Object $validTime)
         if($priorLocal.Count){$snapshot.local=@($priorLocal+@($snapshot.local)|Group-Object d|Sort-Object Name|Select-Object -Last 31|ForEach-Object {$_.Group[-1]})}
         $snapshot.days=@($priorDays+@($snapshot.days)|Group-Object d|Sort-Object Name|Select-Object -Last 90|ForEach-Object {$_.Group[-1]})
+    }
+    if($cfg.boundAt){
+        # A replacement account must not overwrite earlier amounts, including
+        # rows merged from a retry. Align the cutoff with the dashboard's China date.
+        $cutover=[DateTimeOffset]::FromUnixTimeMilliseconds([long]$cfg.boundAt).ToOffset([TimeSpan]::FromHours(8))
+        $startDay=$cutover.ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
+        $sampleTime=[DateTimeOffset]::FromUnixTimeMilliseconds([long]$snapshot.t).ToOffset([TimeSpan]::FromHours(8))
+        if($cutover -gt $sampleTime){throw 'Invalid account change time'}
+        $snapshot.days=@($snapshot.days | Where-Object { $_.d -cge $startDay })
+        $snapshot.local=@($snapshot.local | Where-Object { $_.d -cge $startDay })
+        if(!$snapshot.local.Count -and $snapshot.coverage -in 'ok','partial'){
+            $snapshot.coverage='empty'
+            $snapshot.state=if($officialFailed){'unavailable'}else{'unverified'}
+        }
+        if($sampleTime.Date -lt $cutover.Date.AddDays(30)){
+            # v2 interprets officialRead=true as a full 31-day coverage check.
+            # Tag visible rows with their read time, without generating false
+            # missing observations for dates belonging to the previous account.
+            $snapshot.officialRead=$false
+            foreach($row in $snapshot.days){
+                if(!$row.at){
+                    if($row -is [Collections.IDictionary]){$row['at']=$snapshot.t}
+                    else{$row|Add-Member -NotePropertyName at -NotePropertyValue $snapshot.t}
+                }
+            }
+        }
     }
     Save-Json $pending $snapshot
     $stage='pending'

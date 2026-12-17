@@ -2,7 +2,7 @@
 
 ## Windows Usage Reporter
 
-Version 0.6.0 supports Codex desktop on Windows with the bundled PowerShell 7 and Node 24 runtimes and a Plus or Pro subscription. Zstandard archives require the built-in Node Zstd decoder. Missing decoder support results in limited coverage or a read error. Git access to the public repository is needed for marketplace registration. See [installation and privacy](INSTALL-USAGE.md).
+Version 0.7.0 supports Codex desktop on Windows with the bundled PowerShell 7 and Node 24 runtimes and a Plus or Pro subscription. Zstandard archives require the built-in Node Zstd decoder. Missing decoder support results in limited coverage or a read error. Git access to the public repository is needed for marketplace registration. See [installation and privacy](INSTALL-USAGE.md).
 
 ## Documentation assistant
 
