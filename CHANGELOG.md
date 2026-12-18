@@ -1,5 +1,10 @@
 # Changelog
 
+## Usage Reporter 0.10.4
+
+- Run daily and logon checks without a console or menu. The visible Windows task still runs as the current user and can be paused from `usage.cmd`.
+- Check startup before replacing a running team installation. Recognize the previous PowerShell action during upgrades and reject unrelated actions.
+
 ## Usage Reporter 0.10.3
 
 - On a team upgrade, send the first report immediately. If today's official read is still due, run it early and keep tomorrow's slot. Otherwise send only eligible local summaries or a version receipt when grouping is disabled.

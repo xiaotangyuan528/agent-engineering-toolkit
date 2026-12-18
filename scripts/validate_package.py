@@ -85,7 +85,7 @@ def reporter_check():
     manifest = json.loads((REPORTER / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
     require("hooks" not in manifest and not (REPORTER / "hooks/hooks.json").exists(), "reporter must be hook-free")
     paths = sorted(file.relative_to(REPORTER).as_posix() for file in REPORTER.rglob("*") if file.is_file())
-    expected = [".codex-plugin/plugin.json", "cadence.ps1", "collect.ps1", "delivery.ps1", "dispatch.ps1", "local.mjs",
+    expected = [".codex-plugin/plugin.json", "background.js", "cadence.ps1", "collect.ps1", "delivery.ps1", "dispatch.ps1", "local.mjs",
                 "menu.ps1", "outbox.mjs", "report.ps1", "schedule.ps1", "usage.cmd"]
     require(paths == expected, "unexpected member package contents")
     digest = "\n".join(f"{name} {hashlib.sha256((REPORTER / name).read_bytes()).hexdigest()}" for name in paths)

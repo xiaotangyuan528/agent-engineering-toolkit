@@ -38,7 +38,7 @@ $ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) ('setup-usage-' + [guid]::NewGuid().ToString('N') + '.ps1')
 $source = 'https://raw.githubusercontent.com/xiaotangyuan528/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
 Invoke-WebRequest -Uri $source -OutFile $file -MaximumRedirection 0
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'B3EB9CF3EC90D8BFD320969B59AED627DFE0E1CCF884F30C31E157F0E94291CF') {
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'D88D3D965A1576D5694DC624305F542DC2066D8C6216929CCD876199F621B2BB') {
     throw '安装脚本校验不通过，请刷新官方安装页重新核对。'
 }
 Get-Content -LiteralPath $file
@@ -70,7 +70,7 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 打开安装器返回的 `usage.cmd`。默认位置如下。使用自定义 `CODEX_HOME` 时，将 `%USERPROFILE%\.codex` 换成对应目录。
 
 ```text
-%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.3\usage.cmd
+%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.4\usage.cmd
 ```
 
 **本机模式**仅通过 Codex 自带的账户用量接口读取当前账号的官方记录，在 `%LOCALAPPDATA%\TeamCodexReporterToolkit` 保存用量摘要和采集状态。摘要列出采集日期、当日 Token、本月已有记录的合计和天数、套餐及窗口使用率。日期按北京时间选择，官方日记录沿用返回的日期。缺失项显示为暂无记录。未绑定时不扫描本机会话日志。
@@ -83,6 +83,8 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 
 ## 每天什么时候运行
 
+- 每日定时、登录后检查和补报都在后台运行，不打开控制台或插件菜单，无需成员点选。手动打开 `usage.cmd` 时才显示管理菜单。
+- 使用 Windows 自带的 [Windows Script Host 批处理模式](https://learn.microsoft.com/windows-server/administration/windows-commands/wscript) 和 JScript，无需额外安装。安装器在替换运行中的旧版前检查启动环境。若公司策略禁止运行，请联系管理员，不要修改系统策略。
 - Windows 任务计划程序中可见一条 `Codex Team Usage - …`。按当前 Windows 用户的普通权限运行，无需保存登录密码。首次启用时检查绑定。当天若已查询官方用量，升级不会再查一次。
 - 每台设备分配北京时间 09:00 至 15:45 之前的一个固定时刻，Windows 每天额外随机延迟最多 15 分钟。登录后也会错峰检查是否需要补跑。关机或睡眠时不会唤醒电脑。恢复后如有遗漏，只补采一次。多次开机不会反复读取当天官方日用量和主窗口额度。
 - 需要登录原 Windows 用户，保留 Codex 桌面客户端及其运行时，确保工作账号仍有效。无需主动打开聊天窗口。断网、长期关机或未登录时数据可能延迟超过一天。公司策略禁止计划任务时，请联系管理员，勿绕过限制。

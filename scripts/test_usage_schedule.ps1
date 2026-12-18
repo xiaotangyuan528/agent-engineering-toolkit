@@ -42,19 +42,36 @@ try{
     $at=[DateTimeOffset]::Parse($daily.StartBoundary).ToUnixTimeSeconds()
     Assert-Result ($at -eq (Get-MeterSlot ('a'*64) (Get-MeterDay (Get-MeterClock)))) 'Windows trigger matches the Beijing daily gate exactly'
     Assert-Result ([string]$def.Principal.RunLevel -eq 'Limited' -and [string]$def.Principal.LogonType -eq 'Interactive' -and !$def.Settings.Hidden -and !$def.Settings.WakeToRun -and $def.Settings.StartWhenAvailable -and [string]$def.Settings.MultipleInstances -eq 'IgnoreNew' -and !$def.Settings.DisallowStartIfOnBatteries -and !$def.Settings.StopIfGoingOnBatteries) 'visible standard user, no credentials, no wake, battery and missed starts allowed'
-    Assert-Result ($def.Actions.Count -eq 1 -and $arg -notmatch 'Bypass|EncodedCommand|https:|password|auth.json' -and $arg.Contains('dispatch.ps1')) 'task holds only a runtime resolver and a local path'
-    # Execute the actual launcher against a synthetic, unapproved, empty data folder.
+    Assert-Result ($def.Actions.Count -eq 1 -and $arg -notmatch 'Bypass|EncodedCommand|https:|password|auth.json' -and $arg -ceq ('//B //NoLogo //E:JScript "'+$cache+'\background.js"') -and $def.Actions[0].Execute -ieq (Join-Path $env:SystemRoot 'System32\wscript.exe')) 'task holds only a runtime resolver and a local path'
+    # Instrument only the disposable dispatcher. The test parent does not hide any console.
+    $dispatch=Join-Path $cache 'dispatch.ps1'
+    $original=[IO.File]::ReadAllText($dispatch)
+    $check=@'
+Add-Type -Name ConsoleTest -Namespace MeterTest -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr window);
+"@
+if([MeterTest.ConsoleTest]::IsWindowVisible([MeterTest.ConsoleTest]::GetConsoleWindow())){exit 45}
+'@
+    [IO.File]::WriteAllText($dispatch,$original.Replace('$env:CODEX_HOME=$homeDir',$check+[char]10+'$env:CODEX_HOME=$homeDir'))
     $info=[Diagnostics.ProcessStartInfo]::new($def.Actions[0].Execute,$arg)
     $info.UseShellExecute=$false
-    $info.CreateNoWindow=$true
+    $info.CreateNoWindow=$false
     $info.RedirectStandardError=$true
     $info.Environment['LOCALAPPDATA']=$testRoot
     $info.Environment['CODEX_HOME']='X:\not-the-approved-home'
+    $info.Arguments=$arg+' --check'
+    $probe=[Diagnostics.Process]::Start($info)
+    if(!$probe.WaitForExit(30000)){$probe.Kill($true);throw 'Probe timeout'}
+    Assert-Result ($probe.ExitCode -eq 23 -and !(Test-Path "$dir\state.json")) 'preflight returns the child exit code without launching the reporter'
+    $probe.Dispose()
+    $info.Arguments=$arg
     $process=[Diagnostics.Process]::Start($info)
     if(!$process.WaitForExit(30000)){$process.Kill($true);throw 'Launcher timeout'}
     if($process.ExitCode){throw "Launcher failed: $($process.StandardError.ReadToEnd())"}
     $process.Dispose()
-    Assert-Result ((Get-Content "$dir\state.json" -Raw|ConvertFrom-Json).status -eq 'waiting-for-consent' -and !(Test-Path -LiteralPath $cadenceFile)) 'real Windows launcher resolves Codex PowerShell with Unicode and quotes, no reads without consent'
+    [IO.File]::WriteAllText($dispatch,$original)
+    Assert-Result ((Get-Content "$dir\state.json" -Raw|ConvertFrom-Json).status -eq 'waiting-for-consent' -and !(Test-Path -LiteralPath $cadenceFile)) 'no visible console, real Windows launcher resolves Codex PowerShell with Unicode and quotes, no reads without consent'
     $lib=Get-Content -LiteralPath "$cache\schedule.ps1" -Raw
     $lib=$lib.Replace('Get-ScheduledTask ','Get-SyntheticMeterTask ').Replace('Register-ScheduledTask ','Register-SyntheticMeterTask ').Replace('Set-ScheduledTask ','Set-SyntheticMeterTask ').Replace('Unregister-ScheduledTask ','Unregister-SyntheticMeterTask ')
     if($lib -match '(?:Get|Set|Register|Unregister)-ScheduledTask\b'){throw 'Unmocked scheduler access'}
@@ -98,9 +115,24 @@ try{
     [IO.File]::AppendAllText("$cache\menu.ps1"," ")
     Assert-Result (!(Get-MeterPermit)) 'changed package cannot reuse an existing grant'
     $oldTriggers=$mock.existing.Triggers
-    $mock.existing.Actions[0].Arguments=$mock.existing.Actions[0].Arguments.Replace("\$version\dispatch.ps1","\0.10.1\dispatch.ps1")
+    $originalAction=$mock.existing.Actions[0]
+    $originalAction.Arguments+=' --check'
+    $blocked=$false
+    try{Enable-MeterSchedule -ExistingOnly}catch{$blocked=$true}
+    Assert-Result ($blocked -and $mock.updated -eq 1) 'a modified background action is never replaced'
+    $priorPath=(Join-Path (Split-Path -Parent $cache) '0.10.3\dispatch.ps1').Replace("'","''")
+    $oldArgs=@'
+-NoProfile -NonInteractive -Command "$p=Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' | Sort-Object Version -Descending | ForEach-Object { Join-Path $_.InstallLocation 'dependencies\native\powershell\pwsh.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1; if(!$p){exit 2}; & $p -NoProfile -NonInteractive -File 'ENTRYPOINT'; exit $LASTEXITCODE"
+'@
+    $mock.existing.Actions=@([pscustomobject]@{Execute=(Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe');Arguments=$oldArgs.Replace('ENTRYPOINT',$priorPath)})
+    $old=$mock.existing.Actions[0]
+    $old.Arguments+=' extra'
+    $blocked=$false
+    try{Enable-MeterSchedule -ExistingOnly}catch{$blocked=$true}
+    Assert-Result ($blocked -and $mock.updated -eq 1) 'a modified legacy action is never replaced'
+    $old.Arguments=$oldArgs.Replace('ENTRYPOINT',$priorPath)
     Assert-Result ((Enable-MeterSchedule -ExistingOnly) -and $mock.added -eq 1 -and $mock.updated -eq 2 -and
-        [object]::ReferenceEquals($oldTriggers,$mock.existing.Triggers) -and (Get-MeterPermit)) 'an in-place update replaces only the old action and keeps its triggers'
+        $mock.existing.Actions[0].Arguments -ceq $arg -and [object]::ReferenceEquals($oldTriggers,$mock.existing.Triggers) -and (Get-MeterPermit)) 'an in-place update replaces only the old action and keeps its triggers'
     $mock.existing.Description='other owner'
     $blocked=$false
     try{Disable-MeterSchedule}catch{$blocked=$true}

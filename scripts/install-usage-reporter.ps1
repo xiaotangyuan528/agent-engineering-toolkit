@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.10.3'
-$bundleSha = '109b2817d5ccf27701cc9b7aecff49fb1fb1ae90a188ab62b9b4a138020555a1'
+$version = '0.10.4'
+$bundleSha = 'cf1e2d200fc028e868155654da584eb3549c5075254091f689ae840eccf9b812'
 if ($KeepSchedule -and ($Uninstall -or $InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Use -KeepSchedule alone for an existing installation.' }
 if ($Uninstall -and ($InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Run -Uninstall separately.' }
 $bound = $false
@@ -32,7 +32,7 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
     }
 }
 if (!$Uninstall -and ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin')))) {
-    if (!$InstallOnly) { Write-Output '团队安装将为当前 Windows 用户启用可见的每日计划任务，使用普通权限，关机时不唤醒电脑。可随时用 usage.cmd 选 3 暂停并移除任务。' }
+    if (!$InstallOnly) { Write-Output '团队安装将为当前 Windows 用户启用可见的每日计划任务，使用普通权限，日常上报和登录补跑均无弹窗，关机时不唤醒电脑。可随时用 usage.cmd 选 3 暂停并移除任务。' }
     Write-Output '首次绑定或升级到新版本后立即尝试上报。当天已查过官方用量时只补报已授权的本机数据。平时按北京时间每天 09:00 至 16:00 错峰采一次。电脑错过时，登录或唤醒后可补跑。断网补发沿用原记录。'
     Write-Output '本团队默认按日上报近 31 天的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。换绑后续用上一账号的旧对话，按换绑时间暂估，切回旧账号可能多算。'
     Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
@@ -52,7 +52,7 @@ function Read-CodexPluginData([string[]]$Arguments) {
 }
 
 function Test-ReporterBundle([string]$Root) {
-    $expected = @('.codex-plugin/plugin.json','cadence.ps1','collect.ps1','delivery.ps1','dispatch.ps1','local.mjs','menu.ps1','outbox.mjs','report.ps1','schedule.ps1','usage.cmd')
+    $expected = @('.codex-plugin/plugin.json','background.js','cadence.ps1','collect.ps1','delivery.ps1','dispatch.ps1','local.mjs','menu.ps1','outbox.mjs','report.ps1','schedule.ps1','usage.cmd')
     $folder = Get-Item -LiteralPath $Root -Force
     if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid plugin root.' }
     $entries = @(Get-ChildItem -Force -LiteralPath $Root -Recurse)
@@ -70,6 +70,22 @@ function Test-ReporterBundle([string]$Root) {
     }
 }
 
+function Test-ReporterLauncher([string]$Root) {
+    # Run only the verified startup probe before touching the previous installation.
+    foreach ($base in 'HKCU:', 'HKLM:') {
+        $key = "$base\SOFTWARE\Microsoft\Windows Script Host\Settings"
+        $policy = Get-ItemProperty -LiteralPath $key -Name Enabled -ErrorAction SilentlyContinue
+        if ($null -ne $policy.Enabled -and $policy.Enabled -eq 0) { throw 'Windows Script Host 已停用，未替换原安装和定时任务。' }
+    }
+    $hostPath = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $launcher = Join-Path $Root 'background.js'
+    $probe = Start-Process -FilePath $hostPath -ArgumentList ('//B //NoLogo //E:JScript "' + $launcher + '" --check') -WindowStyle Hidden -PassThru
+    try {
+        if (!$probe.WaitForExit(30000) -or $probe.ExitCode -ne 23) {
+            throw '无窗口启动检查失败。请检查 Windows 脚本策略与 Codex 运行时，未替换原安装和定时任务。'
+        }
+    } finally { $probe.Dispose() }
+}
 function Test-MeterRuntime {
     $runtime = Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' | Sort-Object Version -Descending |
         Where-Object { Test-Path -LiteralPath (Join-Path $_.InstallLocation 'dependencies\native\powershell\pwsh.exe') } | Select-Object -First 1
@@ -167,6 +183,20 @@ function Assert-MeterDirectory([string]$Path) {
 
 # Uninstalling the application and revoking its schedule are independent of
 # forgetting a member. Do not delete a key, pending request, queue or day marker.
+function Test-ReporterAction($action,[string]$parent){
+    # Accept only our current launcher or the exact pre-0.10.4 resolver.
+    $version='\d{1,4}\.\d{1,4}\.\d{1,4}'
+    if($action.Execute -ieq (Join-Path $env:SystemRoot 'System32\wscript.exe')){
+        $pattern='\A//B //NoLogo //E:JScript "'+[regex]::Escape($parent)+$version+'\\background\.js"\z'
+        return $action.Arguments -cmatch $pattern
+    }
+    if($action.Execute -ine (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')){return $false}
+    $entry=[regex]::Escape($parent.Replace("'","''"))+$version+'\\dispatch\.ps1'
+    $legacy=@'
+-NoProfile -NonInteractive -Command "$p=Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' | Sort-Object Version -Descending | ForEach-Object { Join-Path $_.InstallLocation 'dependencies\native\powershell\pwsh.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1; if(!$p){exit 2}; & $p -NoProfile -NonInteractive -File 'ENTRYPOINT'; exit $LASTEXITCODE"
+'@
+    return ($action.Arguments -creplace $entry,'ENTRYPOINT') -ceq $legacy -and $action.Arguments -cmatch $entry
+}
 function Get-ReporterSchedule {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sid))).ToLowerInvariant()
@@ -179,12 +209,10 @@ function Get-ReporterSchedule {
         if ($owner -and $owner -notmatch '^S-1-') {
             $owner = [Security.Principal.NTAccount]::new($owner).Translate([Security.Principal.SecurityIdentifier]).Value
         }
-        $prefix = (Join-Path ([IO.Path]::GetFullPath($homeDir)) 'plugins\cache\agent-engineering-toolkit\usage-reporter\').Replace("'","''")
-        $entryPattern = [regex]::Escape($prefix)+'\d+\.\d+\.\d+\\dispatch\.ps1'''
+        $prefix = Join-Path ([IO.Path]::GetFullPath($homeDir)) 'plugins\cache\agent-engineering-toolkit\usage-reporter\'
         if ($tasks.Count -ne 1 -or $owner -cne $sid -or $task.Description -cne $description -or
             [string]$task.Principal.LogonType -ne 'Interactive' -or [string]$task.Principal.RunLevel -ne 'Limited' -or
-            $task.Actions.Count -ne 1 -or $task.Actions[0].Arguments -notmatch $entryPattern -or
-            $task.Actions[0].Execute -ine (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) {
+            $task.Actions.Count -ne 1 -or !(Test-ReporterAction $task.Actions[0] $prefix)) {
             throw '同名任务的用户、说明或路径与本插件不符，已停止。未移除其他计划任务。'
         }
     }
@@ -358,6 +386,10 @@ if ($changing) {
     }
     Assert-MeterSource $found[0]
     Test-ReporterBundle $found[0].source.path
+    if (!$InstallOnly -and ($TeamLink -or $bound -or (Test-Path -LiteralPath "$storage\device.bin")) -and
+        !(Test-Path -LiteralPath "$sourceFolder\paused")) {
+        Test-ReporterLauncher $found[0].source.path
+    }
     if ($dataGate) {
         $from = if ($retire) { 'team-meter' } elseif ($installed.Count) { $previousVersion } else { 'existing-storage' }
         Save-MeterRecovery $sourceFolder $from

@@ -2,7 +2,7 @@
 # listing, menu launch or passive upgrade never provisions a scheduled task.
 # A local grant pins the installed code, Windows profile and team destination.
 function Get-MeterBundleHash {
-    $names=@('.codex-plugin/plugin.json','cadence.ps1','collect.ps1','delivery.ps1','dispatch.ps1','local.mjs','menu.ps1','outbox.mjs','report.ps1','schedule.ps1','usage.cmd')
+    $names=@('.codex-plugin/plugin.json','background.js','cadence.ps1','collect.ps1','delivery.ps1','dispatch.ps1','local.mjs','menu.ps1','outbox.mjs','report.ps1','schedule.ps1','usage.cmd')
     $root=Get-Item -LiteralPath $PSScriptRoot -Force
     $items=@(Get-ChildItem -LiteralPath $PSScriptRoot -Force -Recurse)
     if(($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -46,6 +46,20 @@ function Get-MeterTaskOwner {
     $name='Codex Team Usage - '+(Hash-Value $sid).Substring(0,12)
     return @{sid=$sid;user=$identity.Name;name=$name;description='Codex Team Usage | usage-reporter@agent-engineering-toolkit | '+$sid}
 }
+function Test-ReporterAction($action,[string]$parent){
+    # Accept only our current launcher or the exact pre-0.10.4 resolver.
+    $version='\d{1,4}\.\d{1,4}\.\d{1,4}'
+    if($action.Execute -ieq (Join-Path $env:SystemRoot 'System32\wscript.exe')){
+        $pattern='\A//B //NoLogo //E:JScript "'+[regex]::Escape($parent)+$version+'\\background\.js"\z'
+        return $action.Arguments -cmatch $pattern
+    }
+    if($action.Execute -ine (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')){return $false}
+    $entry=[regex]::Escape($parent.Replace("'","''"))+$version+'\\dispatch\.ps1'
+    $legacy=@'
+-NoProfile -NonInteractive -Command "$p=Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' | Sort-Object Version -Descending | ForEach-Object { Join-Path $_.InstallLocation 'dependencies\native\powershell\pwsh.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1; if(!$p){exit 2}; & $p -NoProfile -NonInteractive -File 'ENTRYPOINT'; exit $LASTEXITCODE"
+'@
+    return ($action.Arguments -creplace $entry,'ENTRYPOINT') -ceq $legacy -and $action.Arguments -cmatch $entry
+}
 function Get-MeterTask($owner){
     $matchesFound=@(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop|Where-Object {$_.TaskName -ieq $owner.name})
     if(!$matchesFound.Count){return $null}
@@ -58,7 +72,8 @@ function Get-MeterTask($owner){
     }
     if($matchesFound.Count -ne 1 -or $found.Description -cne $owner.description -or
        $taskSid -cne $owner.sid -or
-       [string]$found.Principal.LogonType -ne 'Interactive' -or [string]$found.Principal.RunLevel -ne 'Limited'){
+       [string]$found.Principal.LogonType -ne 'Interactive' -or [string]$found.Principal.RunLevel -ne 'Limited' -or
+       $found.Actions.Count -ne 1 -or !(Test-ReporterAction $found.Actions[0] ((Split-Path -Parent $PSScriptRoot)+'\'))){
         throw 'A different Windows task uses this name. No task was changed.'
     }
     return $found
@@ -76,18 +91,10 @@ function New-MeterTaskDefinition($owner,[string]$seed){
     $user=New-ScheduledTaskPrincipal -UserId $owner.sid -LogonType Interactive -RunLevel Limited
     $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromMinutes(10))
-    $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    # The inbox shell locates the current Store-installed PowerShell 7.
-    # Only the Codex runtime loads package files. Do not change execution policy.
-    $entry=(Join-Path $PSScriptRoot 'dispatch.ps1').Replace("'","''")
-    $launch=@'
-$p=Get-AppxPackage 'OpenAI.CodexPrimaryRuntime*' | Sort-Object Version -Descending | ForEach-Object { Join-Path $_.InstallLocation 'dependencies\native\powershell\pwsh.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-if(!$p){exit 2}
-& $p -NoProfile -NonInteractive -File 'ENTRYPOINT'
-exit $LASTEXITCODE
-'@
-    $launch=($launch -replace '\r?\n','; ').Replace('ENTRYPOINT',$entry)
-    $action=New-ScheduledTaskAction -Execute $exe -Argument ('-NoProfile -NonInteractive -Command "'+$launch+'"')
+    # Keep the task visible to the member. Only the process runs without a console.
+    $exe=Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $entry=Join-Path $PSScriptRoot 'background.js'
+    $action=New-ScheduledTaskAction -Execute $exe -Argument ('//B //NoLogo //E:JScript "'+$entry+'"')
     return New-ScheduledTask -Action $action -Trigger @($daily,$logon) -Principal $user -Settings $settings -Description $owner.description
 }
 function Disable-MeterSchedule {
@@ -122,10 +129,7 @@ function Enable-MeterSchedule([switch]$ExistingOnly) {
     if($ExistingOnly){
         # Upgrade only the action. Never recreate a missing task or replace the
         # user's triggers, settings, permissions or principal during an update.
-        $pattern='(\\usage-reporter\\)\d+\.\d+\.\d+(\\dispatch\.ps1)'
-        if(!$existing.Settings.Enabled -or $existing.Triggers.Count -ne 2 -or $existing.Actions.Count -ne 1 -or
-           $existing.Actions[0].Execute -ine $definition.Actions[0].Execute -or
-           ($existing.Actions[0].Arguments -replace $pattern,'$1*$2') -cne ($definition.Actions[0].Arguments -replace $pattern,'$1*$2')){
+        if(!$existing.Settings.Enabled -or $existing.Triggers.Count -ne 2){
             throw 'Unexpected task action'
         }
         $null=Set-ScheduledTask -TaskName $owner.name -TaskPath '\' -Action $definition.Actions -ErrorAction Stop
