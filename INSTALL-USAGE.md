@@ -14,6 +14,10 @@
 
 未绑定时，插件向指定的团队提交完整的 Codex 登录邮箱和随机设备凭据摘要。管理员批准前不上传用量或套餐。下次定时检查发现已批准时自动绑定并立即采集，之后每天错峰采一次。已绑定时沿用原团队，不重复申请。
 
+## 仓库地址变化
+
+团队市场名仍为 `agent-engineering-toolkit`。已安装 0.10.4 的成员可继续使用原绑定和每日任务。安装器兼容原个人仓库和新组织仓库登记的市场地址，继续校验插件包。无需删除市场或重新申请，也请保留同一市场的其他插件。
+
 ## 试用成员重装
 
 **已绑定、未暂停的团队设备升级至新版本时立即尝试上报一次。** 若当天还未查询官方用量，升级时会提前完成当天采集，原时间到点不再重复查询。当天已查过时，只补报已授权的本机分组。已关闭分组的设备在这种情况下只确认版本，不补报用量。次日恢复原排期。网络重试仍遵守服务端要求的等待时间。
@@ -24,7 +28,7 @@
 
 **普通公开安装**不配置团队。未绑定的设备不会自动上传或启用计划任务。只需要本机统计时，可把下面这行发给 Codex，安装后用 `usage.cmd` 选 4。
 
-> 请安装这个 Windows 用量统计插件供本机使用。https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
+> 请安装这个 Windows 用量统计插件供本机使用。https://github.com/zhisuan-sanbu/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
 
 ## 供 Codex 执行的本机安装步骤
 
@@ -36,9 +40,9 @@
 ```powershell
 $ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) ('setup-usage-' + [guid]::NewGuid().ToString('N') + '.ps1')
-$source = 'https://raw.githubusercontent.com/xiaotangyuan528/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
+$source = 'https://raw.githubusercontent.com/zhisuan-sanbu/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
 Invoke-WebRequest -Uri $source -OutFile $file -MaximumRedirection 0
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'D88D3D965A1576D5694DC624305F542DC2066D8C6216929CCD876199F621B2BB') {
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '8AEA7314BCCFB2D672D36C77438F980B8CCB69CB332193E708459149B0809A41') {
     throw '安装脚本校验不通过，请刷新官方安装页重新核对。'
 }
 Get-Content -LiteralPath $file
@@ -58,7 +62,7 @@ Get-Content -LiteralPath $file
 已确认没有旧版统计插件的新环境可以直接使用以下命令。首次命令注册公开市场，后两条只安装和列出指定插件。已从同一仓库注册过 Git 市场时，可用 `codex plugin marketplace upgrade agent-engineering-toolkit` 更新市场目录。同名本地市场请先由本人核对来源。
 
 ```powershell
-codex plugin marketplace add https://github.com/xiaotangyuan528/agent-engineering-toolkit.git
+codex plugin marketplace add https://github.com/zhisuan-sanbu/agent-engineering-toolkit.git
 codex plugin add usage-reporter@agent-engineering-toolkit
 codex plugin list --marketplace agent-engineering-toolkit --json
 ```

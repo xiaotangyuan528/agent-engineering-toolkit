@@ -32,6 +32,7 @@ if (installed / "hooks/hooks.json").exists() or "hooks" in manifest:
     raise SystemExit("FAIL reporter package contains hooks")
 print("PASS installed reporter version and files match the hook-free package")
 if sys.platform == "win32":
+    subprocess.run(["pwsh", "-NoProfile", "-File", str(ROOT / "scripts/test_usage_marketplace.ps1")], check=True)
     subprocess.run(["pwsh", "-NoProfile", "-File", str(ROOT / "scripts/test_usage_reporter.ps1")], check=True)
 process = subprocess.Popen([cli, "app-server"], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True, encoding="utf-8")

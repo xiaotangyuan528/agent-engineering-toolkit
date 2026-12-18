@@ -1,11 +1,10 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([string]$TeamLink,[switch]$MigrateLegacy,[switch]$InstallOnly,[switch]$Uninstall,[switch]$KeepSchedule)
+param([string]$TeamLink,[switch]$MigrateLegacy,[switch]$InstallOnly,[switch]$Uninstall,[switch]$KeepSchedule,[switch]$PreviousCatalog)
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Windows.' }
 $market = 'agent-engineering-toolkit'
-$repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
 $version = '0.10.4'
 $bundleSha = 'cf1e2d200fc028e868155654da584eb3549c5075254091f689ae840eccf9b812'
@@ -104,9 +103,22 @@ db.close()
     if ($LASTEXITCODE) { throw 'Codex desktop needs Node 24, SQLite and compression support. Existing data was left in place.' }
     return $node
 }
+# Keep existing installations on their registered marketplace. A new install
+# uses the organization unless the pinned team guide used the pre-transfer URL.
+function Get-ReporterRepository([switch]$Previous) {
+    if ($Previous) { return 'xiaotangyuan528/agent-engineering-toolkit' }
+    return 'zhisuan-sanbu/agent-engineering-toolkit'
+}
+function Test-ReporterGitSource($Origin) {
+    if ($Origin.sourceType -cne 'git' -or $Origin.source -isnot [string]) { return $false }
+    foreach ($slug in @((Get-ReporterRepository), (Get-ReporterRepository -Previous))) {
+        if ($Origin.source -cin @($slug, "https://github.com/$slug", "https://github.com/$slug.git")) { return $true }
+    }
+    return $false
+}
 function Assert-MeterSource($Info) {
     $origin = $Info.marketplaceSource
-    if ($origin.sourceType -ceq 'git' -and $origin.source -cin @($repository,$repository.Substring(0,$repository.Length-4),'xiaotangyuan528/agent-engineering-toolkit')) { return }
+    if (Test-ReporterGitSource $origin) { return }
     if ($origin.sourceType -ceq 'local' -and $origin.source -and $Info.source.path) {
         # A local catalog is accepted only at the declared path, with all bytes pinned.
         $root = [IO.Path]::GetFullPath($origin.source).Replace('\\?\','')
@@ -356,6 +368,7 @@ if ($changing) {
     $registered = @($registeredMarkets |
         Where-Object { $_.name -ceq $market })
     if (!$registered.Count) {
+        $repository = 'https://github.com/{0}.git' -f (Get-ReporterRepository -Previous:$PreviousCatalog)
         $result = Read-CodexPluginData -Arguments @('marketplace','add',$repository)
         if ($result.marketplaceName -cne $market) { throw 'Unexpected marketplace name.' }
         $catalog = Read-CodexPluginData -Arguments @('list','--available','--marketplace',$market)
@@ -374,7 +387,7 @@ if ($changing) {
         $previous = @(@($catalog.installed) + @($catalog.available) |
             Where-Object { $_.marketplaceName -ceq $market } | Select-Object -First 1)
         $origin = $previous[0].marketplaceSource
-        if ($origin.sourceType -ne 'git' -or $origin.source -notin @($repository,$repository.Substring(0,$repository.Length-4),'xiaotangyuan528/agent-engineering-toolkit')) {
+        if (!(Test-ReporterGitSource $origin)) {
             throw 'The registered marketplace is local or from another source. Review it first. No source was replaced.'
         }
         $null = Read-CodexPluginData -Arguments @('marketplace','upgrade',$market)

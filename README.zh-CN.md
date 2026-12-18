@@ -9,7 +9,7 @@
 
 ### 安装用量统计
 
-> 请帮我安装这个 Windows 用量统计插件供本机使用。https://github.com/xiaotangyuan528/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
+> 请帮我安装这个 Windows 用量统计插件供本机使用。https://github.com/zhisuan-sanbu/agent-engineering-toolkit/blob/main/INSTALL-USAGE.md
 
 接入团队时，把管理员复制的整段安装指令发给 Codex。安装器会保留原绑定，移除旧插件与对应任务，默认启用 Windows 每日统计。未绑定成员用登录邮箱申请。管理员批准后，首次绑定时采一次，以后每天错峰。无需审核 Hook 或新开对话。上面的公开链接仅供本机安装。查看[安装、权限、暂停和移除说明](INSTALL-USAGE.md)。
 
