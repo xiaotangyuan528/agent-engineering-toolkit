@@ -528,13 +528,77 @@ $snapshot=@{plan='plus';p=23;t=1796256000000;days=@(@{d=$testDay;n=$sampleTokens
     $mock.clock=$mock.clock.AddSeconds(3)
     Set-Content -LiteralPath "$homeDir\local.mjs" -Value ($scanner.Replace('n:30,i:25','n:38,i:33').Replace(',25,5,15',',33,5,15'))
     $slot=(Read-TestDay).next
+    $mock.bundle='rebind-upgrade'
     & $app update
     & $app run
     $estimate=$mock.v3.data[-1]|ConvertFrom-Json
     Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+2 -and $estimate.localOnly -and
         $estimate.local[0].n -eq 38 -and !$estimate.days.Count -and !$estimate.checked -and $null -eq $estimate.p -and
         (Read-TestDay).next -eq $slot -and (Read-TestDay).summary.windowUsedPct -eq 23) 'rebind upgrade refreshes only local numbers once and preserves the next slot'
-    Assert-True (($mock.v3.data -join '') -notmatch 'seed|cadence|nextSample|waiting|probe|verified-return') 'never transmit scheduling data or the thread probe'
+    # Also exercise an ordinary existing binding without a previous account.
+    $ordinary=Read-SampleDevice
+    $ordinary.PSObject.Properties.Remove('previousPin')
+    $ordinary.PSObject.Properties.Remove('boundAt')
+    Save-SampleDevice $ordinary
+    $mock.clock=$mock.clock.AddSeconds(1)
+    $mock.bundle='ordinary-same-day'
+    $before=$mock.v3.data.Count
+    Set-Content -LiteralPath "$homeDir\local.mjs" -Value $scanner
+    & $app setup
+    & $app setup
+    & $app update
+    $estimate=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1 -and $estimate.localOnly -and
+        $estimate.local[0].n -eq 30 -and !$estimate.days.Count -and !$estimate.checked -and $null -eq $estimate.p -and
+        (Read-TestDay).next -eq $slot -and (Read-TestDay).summary.windowUsedPct -eq 23) 'normal same-day upgrade posts once; reinstall and update of identical bytes do nothing'
+
+    # The daily gate from an older release has no bundle marker. Restore a
+    # previous-day failed local scan with a real, later scheduled slot today.
+    $oldDay=Read-TestDay
+    $oldDay.PSObject.Properties.Remove('reportedBundle')
+    $oldDay.day='2026-12-02'
+    $oldDay.next-=86400
+    $oldDay.summary.date=$oldDay.day
+    $oldDay.outcome='local-error'
+    $dayBytes=ConvertTo-SecureString ($oldDay|ConvertTo-Json -Depth 8 -Compress) -AsPlainText -Force
+    [IO.File]::WriteAllText("$data\cadence.bin",($dayBytes|ConvertFrom-SecureString))
+    @{status='local-error';next=$oldDay.next;nextSample=$oldDay.next;official=$oldDay.summary}|ConvertTo-Json -Depth 5|Set-Content "$data\state.json"
+    $early=$mock.clock
+    $before=$mock.v3.data.Count
+    $mock.bundle='ordinary-morning'
+    & $app run
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before) 'changed files cannot trigger a report without a new grant'
+    & $app update
+    $advanced=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ($mock.reads -eq $reads+1 -and $mock.v3.data.Count -eq $before+1 -and !$advanced.localOnly -and $advanced.p -eq 23 -and
+        $advanced.checked.Count -and (Read-TestDay).next -eq $slot -and (Read-TestDay).day -eq '2026-12-03') 'morning upgrade after local-error sends today immediately and preserves the next day slot'
+    $reads=$mock.reads
+    & $app setup
+    $mock.clock=[DateTimeOffset]::FromUnixTimeSeconds($oldDay.next+900).ToOffset([timespan]::FromHours(8))
+    & $app run -Scheduled
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1) 'the scheduled run cannot repeat the early upgrade collection'
+    $mock.clock=$early.AddSeconds(2)
+    $mock.bundle='retry-receipt'
+    $before=$mock.v3.data.Count
+    $mock.v3.simulation='lost'
+    Set-Content -LiteralPath "$homeDir\local.mjs" -Value 'console.log(JSON.stringify({state:"local-error",local:[]}))'
+    & $app setup
+    $failed=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ((Get-Label) -eq 'pending' -and $failed.localOnly -and $failed.coverage -eq 'local-error' -and $failed.state -eq 'unverified' -and
+        !$failed.local.Count -and !$failed.days.Count -and !$failed.checked -and $null -eq $failed.p) 'a failed scan reports version and coverage without a fabricated zero or window'
+    $mock.v3.simulation='ok'
+    & $app update
+    Invoke-DueRetry
+    Assert-True ((Get-Label) -eq 'local-error' -and $mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1) 'a lost upgrade ACK recovers the original packet only'
+    & $app ungroup
+    $mock.bundle='opt-out-upgrade'
+    $mock.clock=$mock.clock.AddSeconds(1)
+    $before=$mock.v3.data.Count
+    & $app update
+    $only=$mock.v3.data[-1]|ConvertFrom-Json
+    Assert-True ($mock.reads -eq $reads -and $mock.v3.data.Count -eq $before+1 -and $only.localOnly -and $only.parser -eq 1 -and
+        !$only.local.Count -and !$only.days.Count -and !$only.sourceSince -and !$only.groupSince -and !(Read-SampleDevice).sourceSince) 'an opt-out with a prior read acknowledges the upgrade without collecting categories'
+    Assert-True (($mock.v3.data -join '') -notmatch 'seed|cadence|nextSample|waiting|probe|verified-return|reportedBundle|ordinary-morning') 'never transmit scheduling data or the thread probe'
     $env:CODEX_THREAD_ID=$savedThread
     $busy=[IO.File]::Open("$data\gate",'Open','ReadWrite','None')
     try{

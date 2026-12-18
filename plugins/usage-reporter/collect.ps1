@@ -61,7 +61,7 @@ function Invoke-CodexRead($number, $method, $parameters) {
 try {
     $started = $process.Start()
     $process.BeginErrorReadLine()
-    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.10.2'};capabilities=@{experimentalApi=$true}}
+    $null = Invoke-CodexRead 1 initialize @{clientInfo=@{name='team_usage_reporter';version='0.10.3'};capabilities=@{experimentalApi=$true}}
     $process.StandardInput.WriteLine('{"method":"initialized"}')
     $account = Invoke-CodexRead 2 'account/read' @{refreshToken=$false}
     if (!$account.account) { throw 'Sign in to Codex first' }
@@ -72,7 +72,7 @@ try {
     $email = $account.account.email
     if (!$email) {throw 'Unsupported account'}
     if ($IdentityOnly) { return }
-    $readSkip=Start-MeterDailyRead $email $accountPin
+    $readSkip=Start-MeterDailyRead $email $accountPin -Upgrade:$upgradeSample
     if ($readSkip) { return }
     $officialFailed=$false
     try {

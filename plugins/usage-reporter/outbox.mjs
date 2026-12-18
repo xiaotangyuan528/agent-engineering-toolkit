@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {existsSync,lstatSync} from 'node:fs'
 
-export const client='0.10.2'
+export const client='0.10.3'
 const capacity=16*1024*1024,limit=16384,dayMs=86400000
 const sha=s=>createHash('sha256').update(s).digest('hex')
 const valid=x=>Number.isSafeInteger(x)&&x>=0
@@ -46,7 +46,9 @@ export function clean(s,{cutover=0,consent=0,scope=0,legacy=false}={}){
  check(fieldList.includes(state)&&qualities.includes(coverage))
  const out={t:s.t,plan,p,state,coverage}
  if(s.localOnly!==undefined){
-  check(s.localOnly===true&&!legacy&&p===null&&!s.days?.length&&!s.officialRead&&!s.coveredFrom&&s.sourceSince)
+  check(s.localOnly===true&&!legacy&&p===null&&!s.days?.length&&!s.officialRead&&!s.coveredFrom)
+  // An opt-out can acknowledge the updated client without sending usage.
+  check(s.sourceSince||!s.groupSince&&!s.local?.length&&state==='unverified'&&coverage==='unverified')
   out.localOnly=true
  }
  const groupSince=!legacy&&consent&&consent<=s.t&&s.groupSince===consent?consent:0

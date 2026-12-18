@@ -1,5 +1,10 @@
 # Changelog
 
+## Usage Reporter 0.10.3
+
+- On a team upgrade, send the first report immediately. If today's official read is still due, run it early and keep tomorrow's slot. Otherwise send only eligible local summaries or a version receipt when grouping is disabled.
+- Keep the encrypted queue and respect pauses and retry delays. Reinstalling identical code does not trigger another collection. The installer distinguishes a cloud receipt from local installation.
+
 ## Usage Reporter 0.10.2
 
 - Estimate new usage in conversations started under the previous binding. Count only requests after the rebind and inside the enabled source window. A return to the old account in the same conversation can overestimate usage.

@@ -13,6 +13,7 @@ $cadenceFile="$dir\cadence.bin"
 $permitFile="$dir\consent.bin"
 $permit=$null
 $installedNow=$false
+$upgradeSample=$false
 $cadence=$null
 $cfg=$null
 $device="$dir\device.bin"
@@ -25,6 +26,7 @@ $script:meterNode=$null
 $script:legacyIssue=$false
 $script:retryAfter=0
 $script:queueInfo=$null
+$script:confirmedDelivery=$false
 . "$PSScriptRoot\delivery.ps1"
 . "$PSScriptRoot\cadence.ps1"
 . "$PSScriptRoot\schedule.ps1"
@@ -453,11 +455,13 @@ try{
     $cadence=Read-MeterCadence $prior $cfg
     $summary=$cadence.summary
     if(Update-MeterWindow $cadence $nowAt){Save-Secret $cadence $cadenceFile}
-    $due=Test-MeterDue $cadence $nowAt
-    # On a package change, refresh today's estimate once for a known rebind.
-    # Keep the cadence and the existing official reading, even on a retry.
-    $rebound=$installedNow -and $cadence.summary -and $cfg.boundAt -and $cfg.previousPin -cmatch '^[a-f0-9]{64}$'
-    $repair=!$due -and $cadence.day -ceq (Get-MeterDay $nowAt) -and ($cadence.repair -or $rebound) -and $cfg -and (Test-TeamRelay $cfg.url) -and ($cfg.sourceSince -or (Test-DefaultSourceScope $cfg))
+    # Only a verified, explicitly activated team package may advance today's
+    # read. A reinstall of the same package, a logon or a resume cannot.
+    $teamDevice=$cfg -and (Test-TeamRelay $cfg.url)
+    $upgradeSample=$installedNow -and $teamDevice -and $cadence.reportedBundle -cne $permit.bundle
+    $due=Test-MeterDue $cadence $nowAt -Upgrade:$upgradeSample
+    $repair=!$due -and $teamDevice -and $cadence.day -ceq (Get-MeterDay $nowAt) -and
+        ($upgradeSample -or ($cadence.repair -and ($cfg.sourceSince -or (Test-DefaultSourceScope $cfg))))
     $retry=$cfg -and ([int]$prior.queue.count -gt [int]$prior.queue.held -or (Test-Path -LiteralPath $pending) -or
         @(Get-MeterStaging).Count -gt 0)
     if(!$due -and !$repair -and !$retry -and $cfg -and (!$prior -or
@@ -531,27 +535,33 @@ try{
     $snapshot.local=@()
     $snapshot.coverage='local-error'
     $snapshot.officialRead=[bool](!$officialFailed -and !$repair)
-    try{
-        $env:METER_THREAD=$null
-        $env:METER_GROUP_SINCE=[string]$cfg.groupSince
-        $env:METER_SOURCE_SINCE=[string]$cfg.sourceSince
-        $env:METER_SCAN_AT=[string]$snapshot.t
-        if($cfg.sourceSince){$snapshot.sourceSince=[long]$cfg.sourceSince}
-        if($cfg.groupSince){$snapshot.groupSince=[long]$cfg.groupSince}
-        $env:METER_PIN=if($account.pin){$account.pin}elseif(!$cfg.previousPin){$cfg.pin}
-        $env:METER_BOUND_AT=$cfg.boundAt
-        # A cached pin alone cannot authorize an estimate across a rebind.
-        $env:METER_PREVIOUS_PIN=if(Test-TeamRelay $cfg.url){$cfg.previousPin}else{$null}
-        $sample=Read-LocalTotals
-        if($sample.state -in 'ok','partial','empty' -and $env:METER_PIN -and $env:METER_PIN -ceq $sample.identity){
-            if(!$cfg.pin){
-                $cfg|Add-Member -NotePropertyName pin -NotePropertyValue $sample.identity -Force
-                Save-Secret $cfg
-            }
-            $snapshot.local=@($sample.local)
-            $snapshot.coverage=if(!$snapshot.local.Count){'empty'}else{$sample.state}
-        }elseif($sample.state -eq 'unverified'){$snapshot.coverage='unverified'}
-    }catch{$snapshot.coverage='local-error'}
+    # When grouping was explicitly declined, a same-day upgrade acknowledges
+    # the new version only. Never scan extra categories or change their scope.
+    $receiptOnly=$repair -and !$cfg.sourceSince
+    if($receiptOnly){$snapshot.coverage='unverified'}
+    else{
+        try{
+            $env:METER_THREAD=$null
+            $env:METER_GROUP_SINCE=[string]$cfg.groupSince
+            $env:METER_SOURCE_SINCE=[string]$cfg.sourceSince
+            $env:METER_SCAN_AT=[string]$snapshot.t
+            if($cfg.sourceSince){$snapshot.sourceSince=[long]$cfg.sourceSince}
+            if($cfg.groupSince){$snapshot.groupSince=[long]$cfg.groupSince}
+            $env:METER_PIN=if($account.pin){$account.pin}elseif(!$cfg.previousPin){$cfg.pin}
+            $env:METER_BOUND_AT=$cfg.boundAt
+            # A cached pin alone cannot authorize an estimate across a rebind.
+            $env:METER_PREVIOUS_PIN=if(Test-TeamRelay $cfg.url){$cfg.previousPin}else{$null}
+            $sample=Read-LocalTotals
+            if($sample.state -in 'ok','partial','empty' -and $env:METER_PIN -and $env:METER_PIN -ceq $sample.identity){
+                if(!$cfg.pin){
+                    $cfg|Add-Member -NotePropertyName pin -NotePropertyValue $sample.identity -Force
+                    Save-Secret $cfg
+                }
+                $snapshot.local=@($sample.local)
+                $snapshot.coverage=if(!$snapshot.local.Count){'empty'}else{$sample.state}
+            }elseif($sample.state -eq 'unverified'){$snapshot.coverage='unverified'}
+        }catch{$snapshot.coverage='local-error'}
+    }
     # The v2 state remains understood by older relays. New relays also read coverage.
     $snapshot.state=switch($snapshot.coverage){
         'ok' {'ok'}
@@ -586,11 +596,10 @@ try{
             }
         }
     }
-    if($repair -and !$snapshot.local.Count){
-        Mark-State $snapshot.coverage 60 $cadence.count
-        return
-    }
-    $outcome=if($officialFailed){$snapshot.state}elseif($snapshot.coverage -eq 'ok'){'sent'}else{$snapshot.coverage}
+    # A failed local scan can still acknowledge the version. Keep the error
+    # in coverage, without inventing a zero or a second official observation.
+    if($repair -and $snapshot.state -eq 'local-error'){$snapshot.state='unverified'}
+    $outcome=if($receiptOnly){$cadence.outcome}elseif($officialFailed){$snapshot.state}elseif($snapshot.coverage -eq 'ok'){'sent'}else{$snapshot.coverage}
     $sampleCount=if($repair){$cadence.count}else{$snapshot.days.Count}
     $stage='queue-error'
     try{

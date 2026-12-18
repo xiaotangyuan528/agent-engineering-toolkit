@@ -115,6 +115,7 @@ function Send-MeterQueue($binding){
             $ack=$response.result
         }
         $accepted=Invoke-MeterQueue $binding @{action='ack';ack=$ack;hash=$m.hash}
+        $script:confirmedDelivery=$true
         if($ack.version -eq 3){$cap.seq=$ack.seq;$cap.hash=$ack.hash}
         if($accepted.stats.count -eq $accepted.stats.held){return}
     }

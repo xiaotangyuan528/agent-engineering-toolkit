@@ -7,8 +7,8 @@ if (!$IsWindows) { throw 'The team usage plugin requires Codex desktop on Window
 $market = 'agent-engineering-toolkit'
 $repository = 'https://github.com/xiaotangyuan528/agent-engineering-toolkit.git'
 $plugin = 'usage-reporter@agent-engineering-toolkit'
-$version = '0.10.2'
-$bundleSha = '80f7d1b928c531dcafa5fd0f4489647fdfa9ecae10ce47f86c632407e590415d'
+$version = '0.10.3'
+$bundleSha = '109b2817d5ccf27701cc9b7aecff49fb1fb1ae90a188ab62b9b4a138020555a1'
 if ($KeepSchedule -and ($Uninstall -or $InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Use -KeepSchedule alone for an existing installation.' }
 if ($Uninstall -and ($InstallOnly -or $MigrateLegacy -or $PSBoundParameters.ContainsKey('TeamLink'))) { throw 'Run -Uninstall separately.' }
 $bound = $false
@@ -33,7 +33,7 @@ if ($PSBoundParameters.ContainsKey('TeamLink')) {
 }
 if (!$Uninstall -and ($TeamLink -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TeamCodexReporterToolkit\device.bin')))) {
     if (!$InstallOnly) { Write-Output '团队安装将为当前 Windows 用户启用可见的每日计划任务，使用普通权限，关机时不唤醒电脑。可随时用 usage.cmd 选 3 暂停并移除任务。' }
-    Write-Output '绑定成功后首次采集，以后按北京时间每天 09:00 至 16:00 错峰采一次。电脑错过时，登录或唤醒后可补跑。断网补发沿用原记录。'
+    Write-Output '首次绑定或升级到新版本后立即尝试上报。当天已查过官方用量时只补报已授权的本机数据。平时按北京时间每天 09:00 至 16:00 错峰采一次。电脑错过时，登录或唤醒后可补跑。断网补发沿用原记录。'
     Write-Output '本团队默认按日上报近 31 天的 OpenAI、Custom、其他和未知来源分类、计数依据、记录条数、输入、输出及缓存。换绑后续用上一账号的旧对话，按换绑时间暂估，切回旧账号可能多算。'
     Write-Output '不上传对话、代码、路径、服务网址或 Codex 凭证。已关闭分类或暂停的设置会保留。可在 usage.cmd 选 9 关闭分类，选 3 暂停全部上报。'
 }
@@ -433,8 +433,10 @@ if ($InstallOnly) {
         throw '尚未启用。请检查 Windows 计划任务权限和暂停状态。'
     } else {
         if (Test-Path -LiteralPath $display) {
-            $status = (Get-Content -Raw -LiteralPath $display | ConvertFrom-Json).status
-            Write-Output "本机最新状态 $status 。待审时，管理员批准后下次定时检查自动采集，也可打开 usage.cmd 选 1 立即检查审批。"
+            $latest = Get-Content -Raw -LiteralPath $display | ConvertFrom-Json
+            Write-Output "本机状态 $($latest.status)（$($latest.time)）。安装成功和云端确认分别显示。"
+            if ($latest.status -eq 'team-pending') { Write-Output '待管理员批准。下次定时检查自动采集，也可打开 usage.cmd 选 1 立即检查审批。' }
+            if ($latest.queue.count) { Write-Output "还剩 $($latest.queue.count) 批数据待处理。请保留原绑定和本机数据。" }
         }
     }
 }

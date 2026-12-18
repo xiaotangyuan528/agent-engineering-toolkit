@@ -6,7 +6,7 @@
 
 管理员从看板「成员管理 → 接入审批」复制安装指令，私发给成员。成员用工作账号把整段发给 Codex 即可。新装和试用成员重装使用同一句话。
 
-> 请用下面的链接安装或更新团队 Codex 用量统计，保留原绑定，清理本插件旧任务并启用 Windows 每日错峰上报。未绑定时用 Codex 登录邮箱申请，批准后上报官方日用量和近 31 天本机分类汇总。
+> 请用下面的链接安装或更新团队 Codex 用量统计，保留原绑定，清理本插件旧任务并启用 Windows 每日错峰上报。未绑定时用 Codex 登录邮箱申请，批准后上报官方日用量和近 31 天本机分类汇总。已绑定且未暂停时，升级至新版后立即尝试上报。
 >
 > 在这里附上管理员提供的团队链接
 
@@ -15,6 +15,10 @@
 未绑定时，插件向指定的团队提交完整的 Codex 登录邮箱和随机设备凭据摘要。管理员批准前不上传用量或套餐。下次定时检查发现已批准时自动绑定并立即采集，之后每天错峰采一次。已绑定时沿用原团队，不重复申请。
 
 ## 试用成员重装
+
+**已绑定、未暂停的团队设备升级至新版本时立即尝试上报一次。** 若当天还未查询官方用量，升级时会提前完成当天采集，原时间到点不再重复查询。当天已查过时，只补报已授权的本机分组。已关闭分组的设备在这种情况下只确认版本，不补报用量。次日恢复原排期。网络重试仍遵守服务端要求的等待时间。
+
+看到「云端已确认」表示收到了回执。若只显示安装成功或旧的本机状态，请在 `usage.cmd` 查看待传批次和下次时间。重复安装同一版本不会再次提前采集。
 
 同一指令自动校验新包、备份原数据、移除旧版统计插件及其匹配的计划任务、安装最新版。不会修改其他插件。保留原绑定、暂停状态、来源选择、待传数据和当天采集记录。不要选择「7 清除绑定」，不要自行卸载整个插件市场。
 
@@ -34,7 +38,7 @@ $ErrorActionPreference = 'Stop'
 $file = Join-Path ([IO.Path]::GetTempPath()) ('setup-usage-' + [guid]::NewGuid().ToString('N') + '.ps1')
 $source = 'https://raw.githubusercontent.com/xiaotangyuan528/agent-engineering-toolkit/main/scripts/install-usage-reporter.ps1'
 Invoke-WebRequest -Uri $source -OutFile $file -MaximumRedirection 0
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne '6E1C50430AFE17DE9BE082E21E9973120D69468BD4446293C5197BDC5C2E0E97') {
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne 'B3EB9CF3EC90D8BFD320969B59AED627DFE0E1CCF884F30C31E157F0E94291CF') {
     throw '安装脚本校验不通过，请刷新官方安装页重新核对。'
 }
 Get-Content -LiteralPath $file
@@ -66,7 +70,7 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 打开安装器返回的 `usage.cmd`。默认位置如下。使用自定义 `CODEX_HOME` 时，将 `%USERPROFILE%\.codex` 换成对应目录。
 
 ```text
-%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.2\usage.cmd
+%USERPROFILE%\.codex\plugins\cache\agent-engineering-toolkit\usage-reporter\0.10.3\usage.cmd
 ```
 
 **本机模式**仅通过 Codex 自带的账户用量接口读取当前账号的官方记录，在 `%LOCALAPPDATA%\TeamCodexReporterToolkit` 保存用量摘要和采集状态。摘要列出采集日期、当日 Token、本月已有记录的合计和天数、套餐及窗口使用率。日期按北京时间选择，官方日记录沿用返回的日期。缺失项显示为暂无记录。未绑定时不扫描本机会话日志。
@@ -75,7 +79,7 @@ codex plugin list --marketplace agent-engineering-toolkit --json
 
 **换绑后可以继续原对话。** 团队版开启来源分组且本机保留上一绑定标记时，旧对话从换绑和允许采集的较晚时刻开始计入当前成员的本机暂估。只计最近 31 天内的新增用量，不计在原账号下另开的新对话。切回原账号继续同一对话可能多算。只上报分组数字，账号标记和对话标识留在本机。官方日用量优先。
 
-已有绑定且每日任务正常运行时，使用同一份已校验的安装脚本执行 `& $file -KeepSchedule`，只更新现有任务的插件路径。若原任务缺失或已暂停则停止。换绑设备当天已采过官方数据时，升级只补传本机统计，不会重复查询官方日值。
+已有绑定且每日任务正常运行时，使用同一份已校验的安装脚本执行 `& $file -KeepSchedule`，只更新现有任务的插件路径。若原任务缺失或已暂停则停止。所有已绑定设备当天已采过官方数据时，升级不会重复查询官方日值。
 
 ## 每天什么时候运行
 

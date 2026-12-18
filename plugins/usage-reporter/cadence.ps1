@@ -72,21 +72,23 @@ function Update-MeterWindow($record,[DateTimeOffset]$when){
     }
     return $changed
 }
-function Test-MeterDue($record,[DateTimeOffset]$when){
+function Test-MeterDue($record,[DateTimeOffset]$when,[switch]$Upgrade){
     $today=Get-MeterDay $when
     if($record.day -cgt $today){$script:stage='clock-conflict';throw 'Check the computer date'}
     if(!$record.day){return $true} # First binding, even before the daily slot.
-    return $record.day -clt $today -and $when.ToUnixTimeSeconds() -ge [long]$record.next
+    # An explicit team upgrade can bring today's sample forward, never
+    # repeat it. Keep the original seed and tomorrow's scheduled slot.
+    return $record.day -clt $today -and ($Upgrade -or $when.ToUnixTimeSeconds() -ge [long]$record.next)
 }
 function Test-MeterPinConflict($binding,[string]$pin){
     return ($binding -and $pin -and (($binding.pin -and $binding.pin -cne $pin) -or $binding.previousPin -ceq $pin))
 }
-function Start-MeterDailyRead([string]$address,[string]$pin){
+function Start-MeterDailyRead([string]$address,[string]$pin,[switch]$Upgrade){
     if($cfg -and (Hash-Value "$($cfg.key)|$($address.ToLowerInvariant())") -cne $cfg.binding){return 'account-changed'}
     if(Test-MeterPinConflict $cfg $pin){return 'unverified'}
     if(Test-Path -LiteralPath $paused){return 'paused'}
     $nowAt=Get-MeterClock
-    if(!(Test-MeterDue $cadence $nowAt)){return 'not-due'}
+    if(!(Test-MeterDue $cadence $nowAt -Upgrade:$Upgrade)){return 'not-due'}
     # Reserve before the first usage RPC, even if it times out or the process
     # dies. Subsequent runs may deliver sealed data, never repeat this read.
     Set-MeterAttempt $cadence (Get-MeterDay $nowAt)
@@ -98,6 +100,9 @@ function Start-MeterDailyRead([string]$address,[string]$pin){
     return $null
 }
 function Set-MeterOutcome([string]$label,$info,[int]$count){
+    # This is recorded only once the snapshot is durable. A lost receipt
+    # must retry the original bytes instead of taking a second snapshot.
+    if($cfg){$cadence|Add-Member -NotePropertyName reportedBundle -NotePropertyValue $permit.bundle -Force}
     $cadence.outcome=$label
     $cadence.count=$count
     $cadence.summary=$info
@@ -110,4 +115,11 @@ function Finish-MeterDelivery {
     if($script:queueInfo.count){Mark-State 'pending' 2 $cadence.count;return}
     $label=if($cadence.outcome){$cadence.outcome}else{'delivered'}
     Mark-State $label 0 $cadence.count -Daily
+    if($installedNow -and $script:confirmedDelivery -and $upgradeSample){
+        if($receiptOnly){Write-Host '云端已确认插件版本。今天已采集，按原设置不补传分类。'}
+        elseif($repair -and $label -eq 'local-error'){Write-Host '云端已收到插件版本。本机读取失败，未补传用量。'}
+        elseif($repair -and $label -in 'unverified','empty'){Write-Host '云端已收到插件版本。本机暂无可核实的新用量。'}
+        elseif($repair){Write-Host '云端已确认本机补报。沿用今天的官方采样。'}
+        else{Write-Host '云端已确认本次上报。今天不再查询官方用量。'}
+    }
 }
